@@ -23,6 +23,7 @@ enum StreamStates {
 export class YoutubeService {
   private readonly logger = new Logger(YoutubeService.name);
   private agent: any = undefined;
+  private cookiesFilePath?: string;
 
   constructor(private readonly configService: ConfigService) {
     this.initAgent();
@@ -30,32 +31,121 @@ export class YoutubeService {
 
   private initAgent(): void {
     try {
-      const cookiesEnv = process.env.YOUTUBE_COOKIES;
-      const cookiesPath =
-        process.env.COOKIES_PATH ||
-        path.resolve(__dirname, '../../cookies.txt');
+      let rawCookies = process.env.YOUTUBE_COOKIES || process.env.YOUTUBE_COOKIES_BASE64;
+      const customCookiesPath = process.env.COOKIES_PATH;
+      const defaultCookiesPath = path.resolve(process.cwd(), 'cookies.txt');
+      const tempCookiesPath = path.resolve('/tmp', 'youtube_cookies.txt');
 
-      if (cookiesEnv) {
+      if (!rawCookies && customCookiesPath && fs.existsSync(customCookiesPath)) {
+        rawCookies = fs.readFileSync(customCookiesPath, 'utf8');
+      } else if (!rawCookies && fs.existsSync(defaultCookiesPath)) {
+        rawCookies = fs.readFileSync(defaultCookiesPath, 'utf8');
+      }
+
+      if (!rawCookies) {
+        this.logger.log('No YouTube cookies provided. Proceeding with anonymous mode.');
+        return;
+      }
+
+      // Check if base64 encoded
+      let content = rawCookies.trim();
+      if (content.startsWith('base64:')) {
+        content = Buffer.from(content.slice(7), 'base64').toString('utf8');
+      } else if (
+        !content.includes('\n') &&
+        !content.includes('\t') &&
+        content.length > 50 &&
+        /^[A-Za-z0-9+/=]+$/.test(content)
+      ) {
         try {
-          const parsed = JSON.parse(cookiesEnv);
-          this.agent = ytdl.createAgent(parsed);
-          this.logger.log('Loaded YouTube cookies from YOUTUBE_COOKIES env');
+          content = Buffer.from(content, 'base64').toString('utf8');
+        } catch {}
+      }
+
+      let parsedCookieArray: any[] = [];
+      let netscapeContent = '';
+
+      // Check if JSON or Netscape format
+      if (content.startsWith('[') && content.endsWith(']')) {
+        try {
+          parsedCookieArray = JSON.parse(content);
+          netscapeContent = this.jsonToNetscape(parsedCookieArray);
         } catch {
-          this.logger.warn('YOUTUBE_COOKIES is not valid JSON, skipping agent');
+          this.logger.warn('Failed to parse cookies as JSON');
         }
-      } else if (fs.existsSync(cookiesPath)) {
-        const content = fs.readFileSync(cookiesPath, 'utf8');
+      } else {
+        // Assume Netscape HTTP Cookie File format
+        netscapeContent = content;
+        parsedCookieArray = this.parseNetscape(content);
+      }
+
+      // Save cookies file for yt-dlp
+      const targetPath =
+        process.platform === 'win32'
+          ? defaultCookiesPath
+          : (fs.existsSync('/tmp') ? tempCookiesPath : defaultCookiesPath);
+
+      try {
+        fs.writeFileSync(targetPath, netscapeContent, 'utf8');
+        this.cookiesFilePath = targetPath;
+        this.logger.log(
+          `YouTube cookies written to ${targetPath} for yt-dlp (${parsedCookieArray.length} cookies found)`,
+        );
+      } catch (writeErr: any) {
+        this.logger.warn(`Could not write cookies file: ${writeErr?.message}`);
+      }
+
+      // Also initialize agent for ytdl-core fallback
+      if (parsedCookieArray.length > 0) {
         try {
-          const parsed = JSON.parse(content);
-          this.agent = ytdl.createAgent(parsed);
-          this.logger.log(`Loaded YouTube cookies from ${cookiesPath}`);
-        } catch {
-          this.logger.warn(`Cookies file at ${cookiesPath} is not valid JSON`);
+          this.agent = ytdl.createAgent(parsedCookieArray);
+          this.logger.log('YouTube cookies agent initialized for ytdl-core');
+        } catch (agentErr: any) {
+          this.logger.warn(`Could not create ytdl-core agent: ${agentErr?.message}`);
         }
       }
     } catch (e: any) {
-      this.logger.warn(`Failed to initialize ytdl agent: ${e?.message || e}`);
+      this.logger.warn(`Failed to initialize YouTube cookies: ${e?.message || e}`);
     }
+  }
+
+  private parseNetscape(content: string): any[] {
+    const cookies: any[] = [];
+    const lines = content.split('\n');
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const parts = trimmed.split('\t');
+      if (parts.length >= 7) {
+        cookies.push({
+          domain: parts[0],
+          path: parts[2],
+          secure: parts[3].toUpperCase() === 'TRUE',
+          expires: parts[4] ? Number(parts[4]) : undefined,
+          name: parts[5],
+          value: parts[6],
+        });
+      }
+    }
+    return cookies;
+  }
+
+  private jsonToNetscape(cookies: any[]): string {
+    let output = '# Netscape HTTP Cookie File\n';
+    for (const c of cookies) {
+      const domain = c.domain || '.youtube.com';
+      const flag = domain.startsWith('.') ? 'TRUE' : 'FALSE';
+      const path = c.path || '/';
+      const secure = c.secure ? 'TRUE' : 'FALSE';
+      const expiration =
+        c.expires || c.expirationDate || Math.floor(Date.now() / 1000) + 86400 * 365;
+      const name = c.name;
+      const value = c.value;
+      if (name && value) {
+        output += `${domain}\t${flag}\t${path}\t${secure}\t${Math.floor(expiration)}\t${name}\t${value}\n`;
+      }
+    }
+    return output;
   }
 
   async findOnYoutubeOne(artist: string, name: string): Promise<string> {
@@ -88,23 +178,40 @@ export class YoutubeService {
   }
 
   private async tryYtDlpDownload(track: TrackEntity, folderName: string): Promise<boolean> {
-    try {
-      const folderNoExt = folderName.replace(/\.[^/.]+$/, '');
-      const format = this.configService.get<string>(EnvironmentEnum.FORMAT) || 'mp3';
-      const cookiesPath = process.env.COOKIES_PATH || path.resolve(__dirname, '../../cookies.txt');
-      const cookiesArg = fs.existsSync(cookiesPath) ? `--cookies "${cookiesPath}"` : '';
+    const folderNoExt = folderName.replace(/\.[^/.]+$/, '');
+    const format = this.configService.get<string>(EnvironmentEnum.FORMAT) || 'mp3';
+    const cookiesArg =
+      this.cookiesFilePath && fs.existsSync(this.cookiesFilePath)
+        ? `--cookies "${this.cookiesFilePath}"`
+        : '';
 
-      const cmd = `yt-dlp -x --audio-format ${format} --audio-quality 0 ` +
-        `--extractor-args "youtube:player_client=android,web" ` +
-        `--no-playlist --no-warnings ${cookiesArg} ` +
-        `-o "${folderNoExt}.%(ext)s" "${track.youtubeUrl}"`;
+    // Try multiple player clients sequentially to maximize success rate
+    const clientStrategies = [
+      'youtube:player_client=mweb,ios',
+      'youtube:player_client=tv_embedded,web',
+      'youtube:player_client=android,web',
+    ];
 
-      await execPromise(cmd, { timeout: 180000 });
-      return fs.existsSync(folderName);
-    } catch (e: any) {
-      this.logger.warn(`yt-dlp attempt failed: ${e?.message || e}`);
-      return false;
+    for (const client of clientStrategies) {
+      try {
+        const cmd =
+          `yt-dlp -x --audio-format ${format} --audio-quality 0 ` +
+          `--extractor-args "${client}" ` +
+          `--no-playlist --no-warnings --no-check-certificates ` +
+          `--user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36" ` +
+          `${cookiesArg} ` +
+          `-o "${folderNoExt}.%(ext)s" "${track.youtubeUrl}"`;
+
+        await execPromise(cmd, { timeout: 180000 });
+        if (fs.existsSync(folderName)) {
+          return true;
+        }
+      } catch (e: any) {
+        const errMsg = e?.stderr || e?.message || String(e);
+        this.logger.warn(`yt-dlp strategy [${client}] failed: ${errMsg}`);
+      }
     }
+    return false;
   }
 
   private downloadWithYtdlCore(track: TrackEntity, folderName: string): Promise<void> {

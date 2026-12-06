@@ -21,8 +21,9 @@ RUN npm run build
 FROM node:20-alpine
 WORKDIR /spooty
 
-# Install runtime dependencies
-RUN apk add --no-cache ffmpeg redis curl python3 yt-dlp \
+# Install runtime dependencies: ffmpeg, redis, python3, curl, ca-certificates and latest yt-dlp
+RUN apk add --no-cache ffmpeg redis curl python3 ca-certificates \
+    && (curl -sSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || apk add --no-cache yt-dlp) \
     && addgroup -S spooty && adduser -S spooty -G spooty
 
 # Copy built app and dependencies
