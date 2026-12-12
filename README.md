@@ -40,7 +40,7 @@ For detailed configuration, see available [environment variables](#environment-v
 
 #### Docker command
 ```shell
-docker run -d -p 3000:3000 -v /path/to/downloads:/spooty/backend/downloads raiper34/spooty:latest
+docker run -d -p 3000:3000 -v /path/to/downloads:/spooty/dist/backend/downloads raiper34/spooty:latest
 ```
 
 #### Docker compose
@@ -61,11 +61,14 @@ services:
 Spooty can be also build from source files on your own.
 
 #### Requirements
-- Node v18.19.1 (it is recommended to use `nvm` node version manager to install proper version of node)
-- Redis in memory cache
+- Node **20** LTS (see `.nvmrc`; do not use Node 24 with the current `sqlite3` version — it has no prebuilt binary for it)
+- `yt-dlp` and `ffmpeg` on your `PATH` (required to actually download; Docker image already contains them)
+- Redis running locally (BullMQ queues). With Docker Compose a separate `redis` service is provided.
+
+> Long playlists: creation is bulk/non-blocking, Spotify pagination goes beyond the first 100 tracks, and each playlist folder keeps a `.ytdlp-archive.txt` (yt-dlp download archive) so a restart/resume does not re-download finished tracks. See `vault/04 - Pipeline téléchargement — inspiré Seal.md`.
 
 #### Process
-- install Node v18.19.1 using `nvm install` and use that node version `nvm use`
+- install Node 20 using `nvm install` and use that node version `nvm use`
 - from project root install all dependencies using `npm install`
 - copy `.env.default` as `.env` in `src/backend` folder and modify desired environment properties (see [environment variables](#environment-variables))
 - build source files `npm run build`
@@ -85,7 +88,14 @@ Some behaviour and settings of Spooty can be configured using environment variab
  PORT           | 3000                                        | Port of Spooty server                                                                                                                                            |
  REDIS_PORT     | 6379                                        | Port of Redis server                                                                                                                                             |
  REDIS_HOST     | localhost                                   | Host of Redis server                                                                                                                                             |
- RUN_REDIS      | false                                       | Whenever Redis server should be started from backend (recommended for Docker environment)                                                                        |
+ REDIS_RUN      | false                                       | Whenever Redis server should be started from backend (recommended for Docker environment)                                                                        |
+
+| SEARCH_CONCURRENCY | 2 | Parallel YouTube searches (search queue) |
+| DOWNLOAD_CONCURRENCY | 1 | Parallel downloads (keep 1 on small/cloud instances, raise locally) |
+| SEARCH_DELAY_MS / DOWNLOAD_DELAY_MS | 300 / 0 | Pacing between jobs (ms) |
+| SEARCH_TIMEOUT_MS / YTDLP_TIMEOUT_MS | 30000 / 240000 | Per-search / per-attempt timeouts |
+| YT_DLP_PATH / YT_DLP_EXTRA_ARGS | `yt-dlp` / — | yt-dlp binary path / extra yt-dlp arguments (Seal-style custom command) |
+| YOUTUBE_COOKIES(_BASE64) / COOKIES_PATH | — | YouTube cookies (Netscape/JSON/base64) for the cloud-IP bot wall |
 
 # ⚖️ License
 [MIT](https://choosealicense.com/licenses/mit/)

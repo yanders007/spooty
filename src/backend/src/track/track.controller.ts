@@ -40,8 +40,17 @@ export class TrackController {
     }
     const fileName = this.service.getTrackFileName(track);
     const readStream = createReadStream(filePath);
+    const ext = fileName.split('.').pop()?.toLowerCase();
+    const contentTypes: Record<string, string> = {
+      mp3: 'audio/mpeg',
+      m4a: 'audio/mp4',
+      ogg: 'audio/ogg',
+      opus: 'audio/ogg',
+      flac: 'audio/flac',
+      wav: 'audio/wav',
+    };
     res.set({
-      'Content-Type': 'audio/mpeg',
+      'Content-Type': contentTypes[ext ?? ''] ?? 'application/octet-stream',
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(fileName)}`,
     });
     return new StreamableFile(readStream);

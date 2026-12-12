@@ -11,7 +11,7 @@ import {
   withUIEntities
 } from "@ngneat/elf-entities";
 import {joinRequestResult, trackRequestResult} from "@ngneat/elf-requests";
-import {combineLatest, filter, first, map, Observable, of, switchMap, tap} from "rxjs";
+import {combineLatest, filter, first, forkJoin, map, Observable, of, switchMap, tap} from "rxjs";
 import {TrackService} from "./track.service";
 import {Socket} from "ngx-socket-io";
 import {Playlist} from "../models/playlist";
@@ -48,6 +48,8 @@ export class PlaylistService {
     withEntities<Playlist>(),
     withUIEntities<PlaylistUi>()
   );
+
+  private readonly collapsedCache = new Map<number, boolean>();
 
   all$ = this.store.combine({
     entities: this.store.pipe(selectAllEntities()),
@@ -99,9 +101,9 @@ export class PlaylistService {
   deleteAllByStatus(status: PlaylistStatusEnum): void {
     this.all$.pipe(
       first(),
-      switchMap(playlists =>
-        combineLatest(playlists.map(item => this.deleteIfStatusEquals$(item.id, status)))
-      )
+      switchMap(playlists => playlists.length
+        ? forkJoin(playlists.map(item => this.deleteIfStatusEquals$(item.id, status)))
+        : of([]))
     ).subscribe();
   }
 
@@ -117,7 +119,8 @@ export class PlaylistService {
     this.http.get<Playlist[]>(ENDPOINT).pipe(
       tap((data: Playlist[]) => this.store.update(
         setEntities(data),
-        setEntities(data.map(item => ({id: item.id, collapsed: false})), {ref: UIEntitiesRef})
+        // Conserve l'état replié choisi par l'utilisateur (cache mémoire)
+        setEntities(data.map(item => ({id: item.id, collapsed: this.collapsedCache.get(item.id) ?? false})), {ref: UIEntitiesRef})
       )),
       tap((data: Playlist[]) => data.forEach(playlist => this.trackService.fetch(playlist.id))),
     ).subscribe();
@@ -130,7 +133,11 @@ export class PlaylistService {
   }
 
   toggleCollapsed(id: number): void {
-    this.store.update(updateEntities(id, old => ({...old, collapsed: !old.collapsed}), { ref: UIEntitiesRef }));
+    this.store.update(updateEntities(id, old => {
+      const collapsed = !old.collapsed;
+      this.collapsedCache.set(id, collapsed);
+      return {...old, collapsed};
+    }, { ref: UIEntitiesRef }));
   }
 
   delete(id: number): void {

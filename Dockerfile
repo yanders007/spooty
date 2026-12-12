@@ -4,6 +4,9 @@
 FROM node:20-alpine AS builder
 WORKDIR /spooty
 
+# sqlite3 (musl) peut nécessiter une compilation native selon la version
+RUN apk add --no-cache python3 make g++
+
 # Copy package files first for better layer caching
 COPY package.json package-lock.json ./
 COPY src/backend/package.json ./src/backend/
@@ -24,6 +27,7 @@ WORKDIR /spooty
 # Install runtime dependencies: ffmpeg, redis, python3, curl, ca-certificates and latest yt-dlp
 RUN apk add --no-cache ffmpeg redis curl python3 ca-certificates \
     && (curl -sSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || apk add --no-cache yt-dlp) \
+    && yt-dlp --version \
     && addgroup -S spooty && adduser -S spooty -G spooty
 
 # Copy built app and dependencies

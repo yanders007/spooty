@@ -4,6 +4,7 @@ export interface Track {
   name: string;
   spotifyUrl: string;
   youtubeUrl: string;
+  duration?: number;
   status: TrackStatusEnum;
   playlistId?: number;
   error?: string;

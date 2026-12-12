@@ -10,6 +10,7 @@ const STORE_NAME = 'track';
 const ENDPOINT = '/api/track';
 enum WsTrackOperation {
   New = 'trackNew',
+  BatchNew = 'tracksNew',
   Update = 'trackUpdate',
   Delete = 'trackDelete',
 }
@@ -61,10 +62,24 @@ export class TrackService {
   }
 
   private initWsConnection(): void {
-    this.socket.on(WsTrackOperation.Update, (track: Track) => this.store.update(upsertEntities(track)));
+    this.socket.on(WsTrackOperation.Update, (track: Track) => {
+      // Ignore les payloads partiels sans id (anciens serveurs) : ils créeraient
+      // une entité fantôme dans le store et casseraient la liste.
+      if (!track?.id) return;
+      const playlistId = track.playlistId ?? (track as any).playlist?.id;
+      this.store.update(upsertEntities({ ...track, playlistId }));
+    });
     this.socket.on(WsTrackOperation.Delete, ({id}: {id: number}) => this.store.update(deleteEntities(id)));
     this.socket.on(WsTrackOperation.New, ({track, playlistId}: {track: Track, playlistId: number}) =>
       this.store.update(upsertEntities([{...track, playlistId}]))
     );
+    // Batch des longues playlists : un seul upsert pour des centaines de titres.
+    this.socket.on(WsTrackOperation.BatchNew, ({tracks, playlistId}: {tracks: Track[], playlistId: number}) => {
+      if (!Array.isArray(tracks) || !tracks.length) return;
+      this.store.update(upsertEntities(tracks.map(track => ({
+        ...track,
+        playlistId: track.playlistId ?? playlistId,
+      }))));
+    });
   }
 }

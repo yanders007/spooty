@@ -1,8 +1,10 @@
 import {Component, Input} from '@angular/core';
 import {CommonModule, NgFor, NgSwitch, NgSwitchCase} from "@angular/common";
 import {TrackService} from "../../services/track.service";
-import {Observable} from "rxjs";
+import {BehaviorSubject, combineLatest, map, Observable} from "rxjs";
 import {Track, TrackStatusEnum} from "../../models/track";
+
+const PAGE_SIZE = 100;
 
 @Component({
     selector: 'app-track-list',
@@ -13,15 +15,34 @@ import {Track, TrackStatusEnum} from "../../models/track";
 })
 export class TrackListComponent {
 
+  private visibleLimit$ = new BehaviorSubject<number>(PAGE_SIZE);
+
   @Input() set playlistId(value: number) {
-    this.tracks$ = this.service.getAllByPlaylist(value);
+    this.visibleLimit$.next(PAGE_SIZE);
+    const tracks$ = this.service.getAllByPlaylist(value);
+    this.tracks$ = tracks$;
+    // Rendu limité : une playlist de 1000 titres ne crée pas 1000 lignes DOM.
+    this.visibleTracks$ = combineLatest([tracks$, this.visibleLimit$]).pipe(
+      map(([tracks, limit]) => ({
+        visible: tracks.slice(0, limit),
+        total: tracks.length,
+        remaining: Math.max(0, tracks.length - limit),
+      })),
+    );
   }
   tracks$!: Observable<Track[]>;
+  visibleTracks$!: Observable<{visible: Track[]; total: number; remaining: number}>;
   trackStatuses = TrackStatusEnum;
 
   constructor(
     private readonly service: TrackService,
   ) { }
+
+  trackById = (_index: number, track: Track): number => track.id;
+
+  showAll(): void {
+    this.visibleLimit$.next(Number.MAX_SAFE_INTEGER);
+  }
 
   delete(id: number): void {
     this.service.delete(id);
