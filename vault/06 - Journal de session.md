@@ -18,6 +18,7 @@ Retour : [[🏠 Index]] · **Nouvelle session ? Ajoute ton entrée en haut** (da
 - **RAM Render Free** : `YTDLP_JS_RUNTIME=node`, `SEARCH_CONCURRENCY=1`, `NODE_OPTIONS=--max-old-space-size=256` (`Dockerfile`, `.env.docker`, `render.yaml`), `--concurrent-fragments 2` dans `youtube.service.ts`.
 - **Recherche YouTube** : `buildSearchQueries()` normalise `\u00A0` et génère une requête simplifiée sans `(feat./with/...)` + repli automatique vers `yt-dlp` (`ytsearch10:`) si `yts` renvoie 0 résultat.
 - **Isolation par navigateur/appareil** : `clientId` UUID généré en `localStorage` (`client-id.ts`), envoyé via `x-client-id` (HTTP), `?clientId=` (download) et Socket.IO `auth.clientId` → filtrage DB (`PlaylistEntity.clientId`), vérification d'ownership sur les routes, et rooms Socket.IO `client:<clientId>` (`shared/client-id.ts`).
+- **Accélération téléchargement + ZIP playlist** : suppression de `--sleep-requests 1` dans `yt-dlp`, `--concurrent-fragments 4`, `--audio-quality 2`, `--socket-timeout 20` ; nouveau writer ZIP streaming zéro-dépendance (`shared/zip-stream.ts`, méthode STORE sans recompression) exposé sur `GET /api/track/playlist/:id/download` + bouton `fa-file-zipper` dans `PlaylistBoxComponent` (en plus du download unitaire par titre).
 
 ---
 

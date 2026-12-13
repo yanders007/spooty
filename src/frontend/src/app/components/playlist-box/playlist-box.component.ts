@@ -5,6 +5,7 @@ import {PlaylistService, PlaylistStatusEnum, PlaylistUi} from "../../services/pl
 import {TrackService} from "../../services/track.service";
 import {Observable, map} from "rxjs";
 import {Playlist} from "../../models/playlist";
+import {getClientId} from "../../services/client-id";
 
 const STATUS2CLASS = {
   [PlaylistStatusEnum.Completed]: 'is-success',
@@ -63,6 +64,17 @@ export class PlaylistBoxComponent {
 
   cancelDownloads(id: number): void {
     this.trackService.cancelPlaylistDownloads(id);
+  }
+
+  downloadPlaylistHref(id: number): string {
+    const base = `/api/track/playlist/${id}/download`;
+    const params = new URLSearchParams();
+    const token = localStorage.getItem('SPOOTY_API_TOKEN') ?? '';
+    const clientId = getClientId();
+    if (token) params.set('token', token);
+    if (clientId) params.set('clientId', clientId);
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
   }
 
   toggleActive(id: number, currentActive: boolean): void {

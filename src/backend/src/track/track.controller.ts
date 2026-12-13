@@ -16,12 +16,15 @@ import type { Response } from 'express';
 import { ConfigService } from '@nestjs/config';
 import { TrackEntity } from './track.entity';
 import { normalizeClientId } from '../shared/client-id';
+import { streamFilesAsZip, ZipEntryInput } from '../shared/zip-stream';
+import { UtilsService } from '../shared/utils.service';
 
 @Controller('track')
 export class TrackController {
   constructor(
     private readonly service: TrackService,
     private readonly configService: ConfigService,
+    private readonly utilsService: UtilsService,
   ) {}
 
   @Get('playlist/:id')
@@ -110,5 +113,51 @@ export class TrackController {
       Number(playlistId),
       normalizeClientId(rawClientId),
     );
+  }
+
+  @Get('playlist/:id/download')
+  async downloadPlaylistZip(
+    @Res() res: Response,
+    @Param('id') playlistId: number,
+    @Headers('x-client-id') rawHeaderClientId?: string,
+    @Query('clientId') rawQueryClientId?: string,
+  ): Promise<void> {
+    const id = Number(playlistId);
+    const clientId =
+      normalizeClientId(rawHeaderClientId) ?? normalizeClientId(rawQueryClientId);
+    const tracks = await this.service.getAllByPlaylist(id, clientId);
+    if (!tracks.length) {
+      throw new NotFoundException(`No tracks found for playlist ${id}`);
+    }
+    const firstWithPlaylist = await this.service.get(tracks[0].id);
+    const playlist = firstWithPlaylist?.playlist;
+
+    const entries: ZipEntryInput[] = [];
+    for (const track of tracks) {
+      const filePath = this.service.getFolderName(track, playlist, tracks);
+      if (existsSync(filePath)) {
+        const entryName = this.service.getTrackFileName(
+          track,
+          this.service.getDuplicateIndex(track, tracks),
+        );
+        entries.push({ filePath, entryName });
+      }
+    }
+
+    if (!entries.length) {
+      throw new NotFoundException(
+        `No downloaded tracks available yet for playlist ${id}`,
+      );
+    }
+
+    const baseName = this.utilsService.stripFileIllegalChars(
+      playlist?.name || `playlist-${id}`,
+    );
+    const zipName = `${baseName || `playlist-${id}`}.zip`;
+    res.set({
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
+    });
+    await streamFilesAsZip(res, entries);
   }
 }

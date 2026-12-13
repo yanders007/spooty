@@ -21,6 +21,13 @@
          [title]="playlist.active ? 'Unsubscribe from playlist changes' : 'Subscribe to playlist changes'"
          (click)="toggleActive(playlist.id, playlist.active)"
       ></i>&nbsp;
+      <a *ngIf="(trackCompletedCount$ | async) as completed"
+         [href]="downloadPlaylistHref(playlist.id)"
+         download
+         class="has-text-black"
+         title="Download all completed tracks as ZIP">
+        <i class="fa-solid fa-file-zipper is-clickable hover-icon"></i>
+      </a>&nbsp;
       <i class="fa-solid fa-repeat is-clickable hover-icon" title="Retry download failed tracks" (click)="retryFailed(playlist.id)"></i>&nbsp;
       <i class="fa-solid fa-ban is-clickable hover-icon" title="Cancel in-progress downloads" (click)="cancelDownloads(playlist.id)"></i>&nbsp;
       <i class="fa-solid fa-xmark is-clickable hover-icon" title="Remove playlist from list" (click)="delete(playlist.id)"></i>&nbsp;
