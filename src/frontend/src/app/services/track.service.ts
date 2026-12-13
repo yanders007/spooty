@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import {createStore} from "@ngneat/elf";
-import {deleteEntities, selectManyByPredicate, upsertEntities, withEntities} from "@ngneat/elf-entities";
+import {deleteEntities, selectManyByPredicate, updateEntities, upsertEntities, withEntities} from "@ngneat/elf-entities";
 import {Socket} from "ngx-socket-io";
 import {map, Observable, tap} from "rxjs";
 import {HttpClient} from "@angular/common/http";
@@ -13,6 +13,7 @@ enum WsTrackOperation {
   BatchNew = 'tracksNew',
   Update = 'trackUpdate',
   Delete = 'trackDelete',
+  Progress = 'trackProgress',
 }
 
 @Injectable({
@@ -61,13 +62,21 @@ export class TrackService {
     this.http.get(`${ENDPOINT}/retry/${id}`).subscribe();
   }
 
+  cancelPlaylistDownloads(playlistId: number): void {
+    this.http.post(`${ENDPOINT}/playlist/${playlistId}/cancel`, {}).subscribe();
+  }
+
   private initWsConnection(): void {
     this.socket.on(WsTrackOperation.Update, (track: Track) => {
       // Ignore les payloads partiels sans id (anciens serveurs) : ils créeraient
       // une entité fantôme dans le store et casseraient la liste.
       if (!track?.id) return;
       const playlistId = track.playlistId ?? (track as any).playlist?.id;
-      this.store.update(upsertEntities({ ...track, playlistId }));
+      this.store.update(upsertEntities({
+        ...track,
+        playlistId,
+        progress: track.status === TrackStatusEnum.Downloading ? track.progress : undefined,
+      }));
     });
     this.socket.on(WsTrackOperation.Delete, ({id}: {id: number}) => this.store.update(deleteEntities(id)));
     this.socket.on(WsTrackOperation.New, ({track, playlistId}: {track: Track, playlistId: number}) =>
@@ -80,6 +89,11 @@ export class TrackService {
         ...track,
         playlistId: track.playlistId ?? playlistId,
       }))));
+    });
+    // Progression fine du téléchargement (sans recharger le track complet).
+    this.socket.on(WsTrackOperation.Progress, ({id, percent}: {id: number, percent: number}) => {
+      if (id === undefined || percent === undefined) return;
+      this.store.update(updateEntities(id, {progress: percent}));
     });
   }
 }

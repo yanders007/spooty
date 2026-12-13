@@ -28,6 +28,9 @@
     <div class="is-flex is-justify-content-space-between">
       <p class="subtitle">Playlists</p>
       <div class="buttons has-addons">
+        <button class="button is-outlined" title="Set API token (only if backend API_TOKEN is configured)" (click)="setApiToken()">
+          <i class="fa-solid fa-key"></i>
+        </button>
         <button class="button is-outlined is-success" title="Remove completed from list" (click)="deleteCompleted()">
           <i class="fa-solid fa-check"></i>
         </button>

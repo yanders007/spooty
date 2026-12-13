@@ -2,6 +2,7 @@ import {Component, Input} from '@angular/core';
 import {AsyncPipe, CommonModule, NgForOf, NgIf} from "@angular/common";
 import {TrackListComponent} from "../track-list/track-list.component";
 import {PlaylistService, PlaylistStatusEnum, PlaylistUi} from "../../services/playlist.service";
+import {TrackService} from "../../services/track.service";
 import {Observable, map} from "rxjs";
 import {Playlist} from "../../models/playlist";
 
@@ -43,7 +44,10 @@ export class PlaylistBoxComponent {
   trackCompletedCount$!: Observable<number>;
   statusClass$!: Observable<string>;
 
-  constructor(private readonly service: PlaylistService) { }
+  constructor(
+    private readonly service: PlaylistService,
+    private readonly trackService: TrackService,
+  ) { }
 
   toggleCollapse(playlistId: number): void {
     this.service.toggleCollapsed(playlistId);
@@ -55,6 +59,10 @@ export class PlaylistBoxComponent {
 
   retryFailed(id: number): void {
     this.service.retryFailed(id);
+  }
+
+  cancelDownloads(id: number): void {
+    this.trackService.cancelPlaylistDownloads(id);
   }
 
   toggleActive(id: number, currentActive: boolean): void {

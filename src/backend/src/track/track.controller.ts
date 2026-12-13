@@ -4,6 +4,7 @@ import {
   Get,
   NotFoundException,
   Param,
+  Post,
   Res,
   StreamableFile,
 } from '@nestjs/common';
@@ -34,11 +35,21 @@ export class TrackController {
     if (!track) {
       throw new NotFoundException(`Track with id ${id} not found`);
     }
-    const filePath = this.service.getFolderName(track, track.playlist);
+    const siblings = track.playlist
+      ? await this.service.getAllByPlaylist(track.playlist.id)
+      : undefined;
+    const filePath = this.service.getFolderName(
+      track,
+      track.playlist,
+      siblings,
+    );
     if (!existsSync(filePath)) {
       throw new NotFoundException(`File not found: ${filePath}`);
     }
-    const fileName = this.service.getTrackFileName(track);
+    const fileName = this.service.getTrackFileName(
+      track,
+      this.service.getDuplicateIndex(track, siblings),
+    );
     const readStream = createReadStream(filePath);
     const ext = fileName.split('.').pop()?.toLowerCase();
     const contentTypes: Record<string, string> = {
@@ -63,6 +74,13 @@ export class TrackController {
 
   @Get('retry/:id')
   retry(@Param('id') id: number): Promise<void> {
-    return this.service.retry(id);
+    return this.service.retry(Number(id));
+  }
+
+  @Post('playlist/:id/cancel')
+  cancelPlaylist(
+    @Param('id') playlistId: number,
+  ): Promise<{ cancelled: number }> {
+    return this.service.cancelPlaylist(Number(playlistId));
   }
 }

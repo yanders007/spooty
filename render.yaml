@@ -23,3 +23,20 @@ services:
         value: localhost
       - key: REDIS_RUN
         value: "true"
+      # --- Optional but strongly recommended on Render (datacenter IP = YouTube bot wall) ---
+      # Export your YouTube cookies (Netscape format, browser extension) and base64 them:
+      #   base64 -w0 cookies.txt   ->   paste the result here (or set it in the dashboard).
+      - key: YOUTUBE_COOKIES_BASE64
+        sync: false
+      # Optional shared-token auth. If set, enter it in the UI with the key button.
+      - key: API_TOKEN
+        sync: false
+      - key: YTDLP_JS_RUNTIME
+        value: deno,node
+      - key: YTDLP_REMOTE_COMPONENTS
+        value: ejs:github
+# NOTE persistent disk (paid plans only, free plan has NO disk):
+# add a disk mounted at /spooty/dist/backend/data, then set
+#   DB_PATH=./data/db.sqlite
+#   DOWNLOADS_PATH=./data/downloads
+# Without it, db + downloads + .ytdlp-archive.txt are lost on every redeploy (bug C4).

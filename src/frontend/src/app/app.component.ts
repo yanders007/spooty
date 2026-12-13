@@ -37,4 +37,16 @@ export class AppComponent {
   deleteFailed(): void {
     this.playlistService.deleteAllByStatus(PlaylistStatusEnum.Error);
   }
+
+  /** Token optionnel si le backend a `API_TOKEN` défini (recharge la page pour reconnecter le socket). */
+  setApiToken(): void {
+    const token = prompt('API token (empty to clear):', localStorage.getItem('SPOOTY_API_TOKEN') ?? '');
+    if (token === null) return;
+    if (token.trim()) {
+      localStorage.setItem('SPOOTY_API_TOKEN', token.trim());
+    } else {
+      localStorage.removeItem('SPOOTY_API_TOKEN');
+    }
+    location.reload();
+  }
 }

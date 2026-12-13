@@ -8,7 +8,7 @@ import * as ffmpeg from 'fluent-ffmpeg';
 import * as yts from 'yt-search';
 import * as ytdl from '@distube/ytdl-core';
 import { Readable } from 'stream';
-import { execFile } from 'child_process';
+import { spawn, ChildProcess } from 'child_process';
 import { UtilsService } from './utils.service';
 
 const META_DATA_TITLE = '-metadata';
@@ -18,6 +18,18 @@ const USER_AGENT =
 enum StreamStates {
   Finish = 'finish',
   Error = 'error',
+}
+
+/** Levée quand un téléchargement/recherche est annulé par l'utilisateur (pas une erreur). */
+export class DownloadCancelledError extends Error {
+  constructor(message = 'Download cancelled by user') {
+    super(message);
+    this.name = 'DownloadCancelledError';
+  }
+}
+
+export function isDownloadCancelled(err: any): boolean {
+  return err instanceof DownloadCancelledError;
 }
 
 /** Découpe YT_DLP_EXTRA_ARGS en arguments argv (respecte les quotes simples/doubles). */
@@ -48,17 +60,101 @@ interface RunResult {
   stderr: string;
 }
 
+interface RunOptions {
+  trackId?: number;
+  onProgress?: (percent: number) => void;
+  maxBuffer?: number;
+}
+
+export interface VideoCandidate {
+  url: string;
+  title: string;
+  author: string;
+  seconds: number;
+}
+
 @Injectable()
 export class YoutubeService {
   private readonly logger = new Logger(YoutubeService.name);
   private agent: any = undefined;
   private cookiesFilePath?: string;
 
+  /** Enfants yt-dlp en cours, par id de track (annulation). */
+  private readonly activeChildren = new Map<number, ChildProcess>();
+  private readonly cancelledTracks = new Set<number>();
+
+  /** Callback de progression (branché par TrackService -> WebSocket). */
+  onProgress?: (trackId: number, percent: number) => void;
+
   constructor(
     private readonly configService: ConfigService,
     private readonly utilsService: UtilsService,
   ) {
     this.initAgent();
+  }
+
+  private envValue(key: EnvironmentEnum): string | undefined {
+    return (this.configService.get<string>(key) ?? process.env[key])?.trim();
+  }
+
+  private getYtDlpBinary(): string {
+    return this.envValue(EnvironmentEnum.YT_DLP_PATH) || 'yt-dlp';
+  }
+
+  /**
+   * Arguments runtime JS pour yt-dlp 2026.x (solver EJS YouTube).
+   * Défaut : deno (installé dans l'image Docker), node en repli.
+   * `YTDLP_JS_RUNTIME=none` ou vide désactive. Sans runtime présent,
+   * yt-dlp ne fait qu'émettre un warning (vérifié) — jamais bloquant.
+   */
+  private getJsRuntimeArgs(): string[] {
+    const raw = this.envValue(EnvironmentEnum.YTDLP_JS_RUNTIME) ?? 'deno,node';
+    if (!raw || raw.toLowerCase() === 'none') return [];
+    const args: string[] = [];
+    for (const runtime of raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)) {
+      args.push('--js-runtimes', runtime);
+    }
+    const remote =
+      this.envValue(EnvironmentEnum.YTDLP_REMOTE_COMPONENTS) ?? 'ejs:github';
+    if (remote && remote.toLowerCase() !== 'none') {
+      args.push('--remote-components', remote);
+    }
+    return args;
+  }
+
+  private getCookiesArgs(): string[] {
+    return this.cookiesFilePath && fs.existsSync(this.cookiesFilePath)
+      ? ['--cookies', this.cookiesFilePath]
+      : [];
+  }
+
+  /** Marque un track comme annulé et tue son processus yt-dlp en cours, s'il existe. */
+  cancelDownload(trackId: number): void {
+    const id = Number(trackId);
+    this.cancelledTracks.add(id);
+    const child = this.activeChildren.get(id);
+    if (child && !child.killed) {
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    }
+  }
+
+  isCancelled(trackId: number): boolean {
+    return this.cancelledTracks.has(Number(trackId));
+  }
+
+  clearCancelled(trackId: number): void {
+    this.cancelledTracks.delete(Number(trackId));
+  }
+
+  private throwIfCancelled(trackId?: number): void {
+    if (trackId !== undefined && this.cancelledTracks.has(Number(trackId))) {
+      throw new DownloadCancelledError();
+    }
   }
 
   private initAgent(): void {
@@ -83,6 +179,13 @@ export class YoutubeService {
         this.logger.log(
           'No YouTube cookies provided. Proceeding with anonymous mode.',
         );
+        if (process.env.RENDER) {
+          this.logger.warn(
+            'Running on Render (datacenter IP) without YouTube cookies: ' +
+              'YouTube may block downloads ("Failed to extract any player response" / bot wall). ' +
+              'Set YOUTUBE_COOKIES or YOUTUBE_COOKIES_BASE64 in the Render env vars.',
+          );
+        }
         return;
       }
 
@@ -190,23 +293,40 @@ export class YoutubeService {
     return output;
   }
 
-  /**
-   * Recherche YouTube avec scoring : ne prend plus aveuglément videos[0]
-   * (karaokés, covers, boucles de 10 h...). Bonus titre/artiste/durée,
-   * pénalités sur les variantes indésirables.
-   */
-  async findOnYoutubeOne(
-    artist: string,
-    name: string,
-    durationMs?: number,
-  ): Promise<string> {
-    const query = `${artist} - ${name}`;
-    this.logger.debug(`Searching "${query}" on YT`);
-    const timeoutMs = parsePositiveInt(
-      this.configService.get<string>(EnvironmentEnum.SEARCH_TIMEOUT_MS) ??
-        process.env[EnvironmentEnum.SEARCH_TIMEOUT_MS],
-      30_000,
-    );
+  /** Recherche via yt-dlp (`ytsearch10:` en flat-playlist). Même binaire que le download. */
+  private async searchWithYtDlp(
+    query: string,
+    timeoutMs: number,
+  ): Promise<VideoCandidate[]> {
+    const args = [
+      '--flat-playlist',
+      '--dump-single-json',
+      '--no-playlist',
+      ...this.getJsRuntimeArgs(),
+      ...this.getCookiesArgs(),
+      `ytsearch10:${query}`,
+    ];
+    const { stdout } = await this.runYtDlp(args, timeoutMs, {
+      maxBuffer: 20 * 1024 * 1024,
+    });
+    const data = JSON.parse(stdout);
+    const entries: any[] = data?.entries ?? [];
+    return entries
+      .filter((e) => e?.id)
+      .map((e) => ({
+        url: e.url?.startsWith('http')
+          ? e.url
+          : `https://www.youtube.com/watch?v=${e.id}`,
+        title: e.title ?? '',
+        author: e.channel ?? e.uploader ?? '',
+        seconds: Number(e.duration ?? 0),
+      }));
+  }
+
+  private async searchWithYts(
+    query: string,
+    timeoutMs: number,
+  ): Promise<VideoCandidate[]> {
     const searchResult: any = await Promise.race([
       yts(query),
       new Promise((_, reject) =>
@@ -217,11 +337,70 @@ export class YoutubeService {
         ),
       ),
     ]);
-    const videos: any[] = (searchResult?.videos ?? []).slice(0, 10);
-    if (!videos.length) {
+    const videos: any[] = searchResult?.videos ?? [];
+    return videos.map((v) => ({
+      url: v.url ?? '',
+      title: v.title ?? '',
+      author: v.author?.name ?? '',
+      seconds: Number(v.seconds ?? 0),
+    }));
+  }
+
+  /**
+   * Recherche YouTube avec scoring : ne prend pas aveuglément videos[0]
+   * (karaokés, covers, boucles de 10 h...). Bonus titre/artiste/durée,
+   * pénalités sur les variantes indésirables.
+   * Moteur : SEARCH_ENGINE=yts (défaut, yt-search) ou ytdlp (binaire yt-dlp).
+   */
+  async findOnYoutubeOne(
+    artist: string,
+    name: string,
+    durationMs?: number,
+  ): Promise<string> {
+    const query = `${artist} - ${name}`;
+    this.logger.debug(`Searching "${query}" on YT`);
+    const engine = (
+      this.envValue(EnvironmentEnum.SEARCH_ENGINE) ?? 'yts'
+    ).toLowerCase();
+    // yt-dlp à froid (deno + EJS distant) peut dépasser 30 s : 60 s par défaut.
+    const timeoutMs = parsePositiveInt(
+      this.envValue(EnvironmentEnum.SEARCH_TIMEOUT_MS),
+      engine === 'ytdlp' ? 60_000 : 30_000,
+    );
+
+    let candidates: VideoCandidate[];
+    try {
+      candidates =
+        engine === 'ytdlp'
+          ? await this.searchWithYtDlp(query, timeoutMs)
+          : await this.searchWithYts(query, timeoutMs);
+    } catch (err: any) {
+      if (engine === 'ytdlp') {
+        throw err;
+      }
+      throw err;
+    }
+    candidates = candidates.slice(0, 10);
+    if (!candidates.length) {
       throw new Error(`No YouTube video found for "${query}"`);
     }
 
+    const best = this.pickBestCandidate(candidates, artist, name, durationMs);
+    if (!best?.url) {
+      throw new Error(`No usable YouTube video found for "${query}"`);
+    }
+    this.logger.debug(
+      `Found "${query}" -> ${best.url} (score ${Math.round(best.score)}, "${best.title}")`,
+    );
+    return best.url;
+  }
+
+  private pickBestCandidate(
+    videos: VideoCandidate[],
+    artist: string,
+    name: string,
+    durationMs?: number,
+  ): (VideoCandidate & { score: number }) | undefined {
     const normName = normalizeText(name);
     const normArtist = normalizeText(artist);
     const nameTokens = normName.split(' ').filter(Boolean);
@@ -234,11 +413,10 @@ export class YoutubeService {
       [/\b(sped up|nightcore|slowed)\b/, -30],
     ];
 
-    let best: any;
-    let bestScore = Number.NEGATIVE_INFINITY;
+    let best: (VideoCandidate & { score: number }) | undefined;
     for (const video of videos) {
       const title = normalizeText(video.title ?? '');
-      const author = normalizeText(video.author?.name ?? '');
+      const author = normalizeText(video.author ?? '');
       let score = 0;
       if (normName && title.includes(normName)) score += 40;
       if (
@@ -263,19 +441,11 @@ export class YoutubeService {
         score -= Math.min(50, diffRatio * 40);
         if (seconds > 480 && durationMs < 10 * 60_000) score -= 60;
       }
-      if (score > bestScore) {
-        bestScore = score;
-        best = video;
+      if (!best || score > best.score) {
+        best = { ...video, score };
       }
     }
-
-    if (!best?.url) {
-      throw new Error(`No usable YouTube video found for "${query}"`);
-    }
-    this.logger.debug(
-      `Found "${query}" -> ${best.url} (score ${Math.round(bestScore)}, "${best.title}")`,
-    );
-    return best.url;
+    return best;
   }
 
   async downloadAndFormat(
@@ -285,6 +455,7 @@ export class YoutubeService {
     this.logger.debug(
       `Downloading ${track.artist} - ${track.name} (${track.youtubeUrl})`,
     );
+    this.throwIfCancelled(track.id);
     const dir = path.dirname(folderName);
     fs.mkdirSync(dir, { recursive: true });
 
@@ -301,34 +472,130 @@ export class YoutubeService {
       return;
     }
 
+    this.throwIfCancelled(track.id);
     this.logger.debug(`Falling back to ytdl-core for ${track.name}`);
     return this.downloadWithYtdlCore(track, folderName);
   }
 
-  private runYtDlp(args: string[], timeoutMs: number): Promise<RunResult> {
-    const bin =
-      this.configService.get<string>(EnvironmentEnum.YT_DLP_PATH) ||
-      process.env[EnvironmentEnum.YT_DLP_PATH] ||
-      'yt-dlp';
+  /**
+   * Lance yt-dlp via spawn (pas de shell) en streamant stdout/stderr :
+   * progression parsée en direct, annulation possible, timeout dur.
+   */
+  private runYtDlp(
+    args: string[],
+    timeoutMs: number,
+    options: RunOptions = {},
+  ): Promise<RunResult> {
+    const bin = this.getYtDlpBinary();
+    const maxBuffer = options.maxBuffer ?? 10 * 1024 * 1024;
     return new Promise((resolvePromise, rejectPromise) => {
-      execFile(
-        bin,
-        args,
-        { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 },
-        (error, stdout, stderr) => {
-          const result = {
-            stdout: String(stdout ?? ''),
-            stderr: String(stderr ?? ''),
-          };
-          if (error) {
-            (error as any).stdout = result.stdout;
-            (error as any).stderr = result.stderr;
-            rejectPromise(error);
-          } else {
-            resolvePromise(result);
+      let child: ChildProcess;
+      try {
+        child = spawn(bin, args, { windowsHide: true });
+      } catch (err: any) {
+        rejectPromise(
+          new Error(`Failed to spawn yt-dlp (${bin}): ${err?.message || err}`),
+        );
+        return;
+      }
+
+      if (options.trackId !== undefined) {
+        this.activeChildren.set(options.trackId, child);
+      }
+
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      let timedOut = false;
+      let lastPercent = -1;
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill('SIGKILL');
+        } catch {}
+      }, timeoutMs);
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (
+          options.trackId !== undefined &&
+          this.activeChildren.get(options.trackId) === child
+        ) {
+          this.activeChildren.delete(options.trackId);
+        }
+      };
+
+      const handleChunk = (chunk: Buffer, isStderr: boolean) => {
+        const text = chunk.toString('utf8');
+        if (isStderr) {
+          stderr = (stderr + text).slice(-2 * 1024 * 1024);
+        } else {
+          stdout = (stdout + text).slice(-maxBuffer);
+        }
+        if (options.onProgress && options.trackId !== undefined) {
+          const matches = [...text.matchAll(/(\d{1,3}(?:\.\d+)?)% of/g)];
+          if (matches.length) {
+            const percent = Math.min(
+              100,
+              Math.max(0, Math.round(Number(matches[matches.length - 1][1]))),
+            );
+            if (percent !== lastPercent) {
+              lastPercent = percent;
+              options.onProgress(percent);
+            }
           }
-        },
-      );
+        }
+      };
+
+      child.stdout?.on('data', (c: Buffer) => handleChunk(c, false));
+      child.stderr?.on('data', (c: Buffer) => handleChunk(c, true));
+
+      child.on('error', (err: any) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (
+          options.trackId !== undefined &&
+          this.cancelledTracks.has(options.trackId)
+        ) {
+          rejectPromise(new DownloadCancelledError());
+          return;
+        }
+        const hint =
+          err?.code === 'ENOENT'
+            ? `yt-dlp binary not found: "${bin}". Install yt-dlp or set YT_DLP_PATH.`
+            : err?.message || String(err);
+        const wrapped: any = new Error(hint);
+        wrapped.stdout = stdout;
+        wrapped.stderr = stderr;
+        rejectPromise(wrapped);
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (
+          options.trackId !== undefined &&
+          this.cancelledTracks.has(options.trackId)
+        ) {
+          rejectPromise(new DownloadCancelledError());
+          return;
+        }
+        if (code === 0) {
+          resolvePromise({ stdout, stderr });
+        } else {
+          const wrapped: any = new Error(
+            timedOut
+              ? `yt-dlp timed out after ${timeoutMs}ms`
+              : `yt-dlp exited with code ${code}`,
+          );
+          wrapped.stdout = stdout;
+          wrapped.stderr = stderr;
+          rejectPromise(wrapped);
+        }
+      });
     });
   }
 
@@ -388,10 +655,26 @@ export class YoutubeService {
     } catch {}
   }
 
+  private lastErrorLines(text: string, maxChars = 900): string {
+    const cleaned = (text ?? '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-6)
+      .join(' | ');
+    return cleaned.slice(0, maxChars) || 'no yt-dlp output';
+  }
+
   /**
    * Téléchargement yt-dlp façon Seal : processus externe en argv (pas de
    * shell), archive de reprise par playlist, fragments concurrents,
    * retries, métadonnées embarquées, pause anti-429 entre requêtes.
+   *
+   * Y10 (Render) : pas de `--user-agent` desktop forcé sur les clients
+   * mobiles/TV (yt-dlp utilise l'UA natif de chaque player_client),
+   * runtime JS deno/node + solver EJS pour yt-dlp 2026.x, retries
+   * contenus (3) pour échouer vite, warnings yt-dlp conservés dans les
+   * logs d'erreur (plus de `--no-warnings` aveugle).
    */
   private async tryYtDlpDownload(
     track: TrackEntity,
@@ -403,18 +686,14 @@ export class YoutubeService {
     const format = this.utilsService.getAudioFormat();
     const archivePath = path.join(dir, '.ytdlp-archive.txt');
     const timeoutMs = parsePositiveInt(
-      this.configService.get<string>(EnvironmentEnum.YTDLP_TIMEOUT_MS) ??
-        process.env[EnvironmentEnum.YTDLP_TIMEOUT_MS],
+      this.envValue(EnvironmentEnum.YTDLP_TIMEOUT_MS),
       240_000,
     );
     const extraArgs = splitArgs(
-      this.configService.get<string>(EnvironmentEnum.YT_DLP_EXTRA_ARGS) ??
-        process.env[EnvironmentEnum.YT_DLP_EXTRA_ARGS],
+      this.envValue(EnvironmentEnum.YT_DLP_EXTRA_ARGS),
     );
-    const cookiesArgs =
-      this.cookiesFilePath && fs.existsSync(this.cookiesFilePath)
-        ? ['--cookies', this.cookiesFilePath]
-        : [];
+    const cookiesArgs = this.getCookiesArgs();
+    const jsRuntimeArgs = this.getJsRuntimeArgs();
 
     // Stratégies player_client, de la plus fiable à la plus exotique.
     // Le client par défaut d'abord : sur beaucoup d'IP, mweb/ios/android ne
@@ -430,9 +709,11 @@ export class YoutubeService {
     const videoId = this.extractVideoId(track.youtubeUrl ?? '');
 
     for (const client of clientStrategies) {
+      this.throwIfCancelled(track.id);
       // Deux passages max : le 2e sert si l'archive disait "déjà fait"
       // alors que le fichier a disparu du disque.
       for (let attempt = 0; attempt < 2; attempt++) {
+        this.throwIfCancelled(track.id);
         const args = [
           '-x',
           // Sans -f explicite, le défaut "best" (muxé) échoue sur les clients
@@ -451,18 +732,18 @@ export class YoutubeService {
           '--concurrent-fragments',
           '4',
           '--retries',
-          '10',
+          '3',
           '--fragment-retries',
-          '10',
+          '3',
           '--socket-timeout',
           '30',
           '--sleep-requests',
           '1',
           '--no-playlist',
-          '--no-warnings',
           '--no-check-certificates',
-          '--user-agent',
-          USER_AGENT,
+          '--progress',
+          '--newline',
+          ...jsRuntimeArgs,
           ...cookiesArgs,
           ...extraArgs,
           ...(client ? ['--extractor-args', client] : []),
@@ -474,7 +755,10 @@ export class YoutubeService {
         ];
 
         try {
-          const { stdout } = await this.runYtDlp(args, timeoutMs);
+          const { stdout } = await this.runYtDlp(args, timeoutMs, {
+            trackId: track.id,
+            onProgress: (percent) => this.onProgress?.(track.id, percent),
+          });
           const printed = stdout
             .split(/\r?\n/)
             .map((l) => l.trim())
@@ -488,18 +772,22 @@ export class YoutubeService {
             return true;
           }
           this.logger.warn(
-            `yt-dlp [${client}] exited OK but no file found (archive skip?), clearing archive entry and retrying`,
+            `yt-dlp [${client ?? 'default'}] exited OK but no file found (archive skip?), clearing archive entry and retrying`,
           );
           this.removeFromArchive(archivePath, videoId);
         } catch (e: any) {
+          if (isDownloadCancelled(e)) {
+            throw e;
+          }
           const errMsg = e?.stderr || e?.message || String(e);
           this.logger.warn(
-            `yt-dlp strategy [${client}] failed: ${String(errMsg).slice(0, 500)}`,
+            `yt-dlp strategy [${client ?? 'default'}] failed: ${this.lastErrorLines(String(errMsg))}`,
           );
           break;
         }
       }
     }
+    this.throwIfCancelled(track.id);
     return false;
   }
 

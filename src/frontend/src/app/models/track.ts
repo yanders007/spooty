@@ -8,6 +8,8 @@ export interface Track {
   status: TrackStatusEnum;
   playlistId?: number;
   error?: string;
+  /** Progression yt-dlp en temps réel (0-100), uniquement pendant Downloading. */
+  progress?: number;
 }
 
 export enum TrackStatusEnum {

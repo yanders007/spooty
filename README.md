@@ -95,7 +95,11 @@ Some behaviour and settings of Spooty can be configured using environment variab
 | SEARCH_DELAY_MS / DOWNLOAD_DELAY_MS | 300 / 0 | Pacing between jobs (ms) |
 | SEARCH_TIMEOUT_MS / YTDLP_TIMEOUT_MS | 30000 / 240000 | Per-search / per-attempt timeouts |
 | YT_DLP_PATH / YT_DLP_EXTRA_ARGS | `yt-dlp` / — | yt-dlp binary path / extra yt-dlp arguments (Seal-style custom command) |
-| YOUTUBE_COOKIES(_BASE64) / COOKIES_PATH | — | YouTube cookies (Netscape/JSON/base64) for the cloud-IP bot wall |
+| YOUTUBE_COOKIES(_BASE64) / COOKIES_PATH | — | YouTube cookies (Netscape/JSON/base64) for the cloud-IP bot wall — **required on Render/cloud IPs** (export from your browser, `base64 -w0 cookies.txt`) |
+| YTDLP_JS_RUNTIME | `deno,node` | JS runtimes for yt-dlp 2026 EJS solver (`none` to disable); Docker image ships deno |
+| YTDLP_REMOTE_COMPONENTS | `ejs:github` | yt-dlp remote components (`none` to disable) |
+| SEARCH_ENGINE | `yts` | YouTube search engine: `yts` (yt-search) or `ytdlp` (yt-dlp `ytsearch10:`) |
+| API_TOKEN | — | Optional shared-token auth for the whole API + WebSocket (healthcheck exempt). Enter it in the UI with the 🔑 button |
 
 # ⚖️ License
 [MIT](https://choosealicense.com/licenses/mit/)

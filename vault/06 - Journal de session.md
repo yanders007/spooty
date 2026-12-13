@@ -7,6 +7,30 @@ Retour : [[🏠 Index]] · **Nouvelle session ? Ajoute ton entrée en haut** (da
 
 ---
 
+## 2026-12-13 — Y10 corrigé + annulation/progression/auth + bug retry trouvé en runtime
+
+**Fait (code)** :
+- **Y10** : suppression de l'`--user-agent` Chrome Windows forcé sur les clients non-web ; args runtime JS yt-dlp 2026.x (`--js-runtimes deno --js-runtimes node --remote-components ejs:github`, surchargeables via `YTDLP_JS_RUNTIME` / `YTDLP_REMOTE_COMPONENTS`) sur recherche **et** téléchargement ; retries contenus à 3 ; plus de `--no-warnings` ; `Dockerfile` installe deno (musl) ; warning boot explicite si `RENDER` sans cookies YouTube. `render.yaml` : `YOUTUBE_COOKIES_BASE64` + `API_TOKEN` en secrets `sync: false`.
+- **Annulation playlist** façon Seal : `POST /api/track/playlist/:id/cancel` (SIGTERM yt-dlp via registre d'enfants, purge `.part`/`.ytdl`, jobs retirés, titres non terminés → `New`), bouton ban côté front.
+- **Progression fine** : parsing `% of` du stdout yt-dlp → WS `trackProgress` → barre `<progress>` dans la liste des titres.
+- **Doublons de noms** : suffixe `(2)`, `(3)` déterministe (par id) quand deux titres nettoient vers le même nom (`AC/DC` vs `AC-DC`).
+- **`SEARCH_ENGINE=ytdlp`** : recherche via le binaire yt-dlp (`ytsearch10:`, flat) en alternative à `yt-search` ; défaut 60 s pour ce moteur (30 s observées insuffisantes à froid), message d'erreur timeout explicite au lieu de `exited with code null`.
+- **`API_TOKEN` optionnel** : garde HTTP (`x-api-token` / `Bearer` / `?token=`, healthcheck exempté) + rejet socket sans token ; front : intercepteur + auth socket + champ token (localStorage).
+- **Tests** : nouveaux specs `youtube.service.spec` (scoring, splitArgs, annulation), `track.service.spec` (bulk, doublons, cancel, retry), `api-token.guard.spec` — **15/15 verts** (+ build be/fe + lint verts).
+
+**Bug trouvé par le test runtime (important)** :
+- Retry **après une annulation** ne redémarrait jamais : track coincé en `Downloading`. Cause : `@Param` Express arrive en **string** (`"1"`) alors que les `Set`/`Map` d'annulation sont indexés par les ids **nombre** de la DB → `clearCancelled("1")` ne retirait jamais `1`. Corrigé par coercition `Number()` au controller (`retry`, `cancel`) et dans `TrackService`/`YoutubeService`, + filet : un handler annulé ne laisse plus un statut `Downloading` orphelin. Tests de régression ajoutés (voir [[03 - Bugs connus et état]] Y11).
+
+**Vérifications réelles (backend prod local, Redis + yt-dlp/ffmpeg/deno portables, moteur `SEARCH_ENGINE=ytdlp`)** :
+- Téléchargement complet ✅ (recherche officielle, mp3, endpoint download 200).
+- Annulation pendant `Downloading` ✅ → statut `New`, `.part` purgés ; retry ensuite → `Completed` ✅.
+- `API_TOKEN` ✅ : 401 sans/mauvais token, 200 avec header ou `?token=`, `GET /api` exempté ; socket sans token déconnecté, avec token : `trackProgress` 0→100 % reçu.
+- Note : 1 recherche ytdlp a dépassé 30 s à froid → d'où le défaut 60 s ci-dessus.
+
+**Reste à faire côté utilisateur** : redéployer sur Render et poser `YOUTUBE_COOKIES_BASE64` (secret du dashboard, indispensable sur IP datacenter) ; retester en prod. L1 (>100 titres) toujours bloqué côté tokens Spotify anonymes (403/429 vérifiés, repli embed ~100).
+
+---
+
 ## 2026-12-13 — Logs Render prod + instructions pour le prochain agent
 
 **Logs analysés (Render `https://spooty.onrender.com`, `2026-12-12 23:01–23:08 UTC`)** :

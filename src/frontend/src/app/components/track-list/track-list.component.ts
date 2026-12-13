@@ -40,6 +40,13 @@ export class TrackListComponent {
 
   trackById = (_index: number, track: Track): number => track.id;
 
+  private readonly apiToken = localStorage.getItem('SPOOTY_API_TOKEN') ?? '';
+
+  downloadHref(track: Track): string {
+    const base = `/api/track/download/${track.id}`;
+    return this.apiToken ? `${base}?token=${encodeURIComponent(this.apiToken)}` : base;
+  }
+
   showAll(): void {
     this.visibleLimit$.next(Number.MAX_SAFE_INTEGER);
   }

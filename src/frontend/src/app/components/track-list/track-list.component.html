@@ -13,12 +13,16 @@
         <i class="fa-brands fa-youtube"></i>
       </a>&nbsp;
       <a *ngIf="track.status === trackStatuses.Completed"
-         href="/api/track/download/{{track.id}}"
+         [href]="downloadHref(track)"
          class="has-text-info"
          title="Download downloaded and locally saved file"
          download>
         <i class="fa-solid fa-download"></i>
       </a>
+      <div *ngIf="track.status === trackStatuses.Downloading && track.progress !== undefined" class="is-flex is-align-items-center" style="gap:.5rem; min-width:180px;">
+        <progress class="progress is-small is-primary" [value]="track.progress" max="100"></progress>
+        <span class="is-size-7">{{track.progress}}%</span>
+      </div>
     </div>
     <div>
       <i *ngIf="track.status === trackStatuses.Error" class="fa-solid fa-repeat hover-icon" title="Retry to download" (click)="retry(track.id)"></i>&nbsp;

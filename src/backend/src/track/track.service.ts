@@ -6,18 +6,24 @@ import { PlaylistEntity } from '../playlist/playlist.entity';
 import { resolve } from 'path';
 import * as path from 'path';
 import * as fs from 'fs';
-import { WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
-import { Server } from 'socket.io';
+import {
+  WebSocketGateway,
+  WebSocketServer,
+  OnGatewayConnection,
+} from '@nestjs/websockets';
+import { Server, Socket } from 'socket.io';
+import { rejectUnauthorizedSocket } from '../auth/api-token.guard';
 import { UtilsService } from '../shared/utils.service';
 import { Queue } from 'bullmq';
 import { InjectQueue } from '@nestjs/bullmq';
-import { YoutubeService } from '../shared/youtube.service';
+import { YoutubeService, isDownloadCancelled } from '../shared/youtube.service';
 
 enum WsTrackOperation {
   New = 'trackNew',
   BatchNew = 'tracksNew',
   Update = 'trackUpdate',
   Delete = 'trackDelete',
+  Progress = 'trackProgress',
 }
 
 const SEARCH_JOB_PREFIX = 'id-';
@@ -25,9 +31,14 @@ const DOWNLOAD_JOB_PREFIX = 'dl-';
 
 @WebSocketGateway()
 @Injectable()
-export class TrackService {
+export class TrackService implements OnGatewayConnection {
   @WebSocketServer() io: Server;
   private readonly logger = new Logger(TrackService.name);
+  private readonly cancelledTracks = new Set<number>();
+
+  handleConnection(client: Socket): void {
+    rejectUnauthorizedSocket(client);
+  }
 
   constructor(
     @InjectRepository(TrackEntity)
@@ -36,7 +47,12 @@ export class TrackService {
     @InjectQueue('track-search-processor') private trackSearchQueue: Queue,
     private readonly utilsService: UtilsService,
     private readonly youtubeService: YoutubeService,
-  ) {}
+  ) {
+    // Progression fine yt-dlp -> WS (le front met à jour la barre sans recharger le track).
+    this.youtubeService.onProgress = (trackId: number, percent: number) => {
+      this.emit(WsTrackOperation.Progress, { id: trackId, percent });
+    };
+  }
 
   private emit(event: string, payload: any): void {
     this.io?.emit(event, payload);
@@ -162,10 +178,81 @@ export class TrackService {
   }
 
   async retry(id: number): Promise<void> {
+    // @Param Express arrive en string : sans coercion, les Set/Map
+    // indexés par id (nombre, depuis la DB) ne matchent jamais.
+    id = Number(id);
     const track = await this.get(id);
     if (!track) return;
+    this.cancelledTracks.delete(id);
+    this.youtubeService.clearCancelled(id);
     await this.enqueueSearch(track);
     await this.update(id, { status: TrackStatusEnum.New, error: undefined });
+  }
+
+  /**
+   * Annule les téléchargements/recherches en cours d'une playlist (façon Seal) :
+   * tue le processus yt-dlp actif, retire les jobs des files, purge les
+   * `.part`, et remet les tracks non terminés à New (retry unitaire possible).
+   * Les titres déjà Completed ne sont pas touchés.
+   */
+  async cancelPlaylist(playlistId: number): Promise<{ cancelled: number }> {
+    playlistId = Number(playlistId);
+    const tracks = await this.getAllByPlaylist(playlistId);
+    const playlist = tracks[0]
+      ? (await this.get(tracks[0].id))?.playlist
+      : undefined;
+    let cancelled = 0;
+    for (const track of tracks) {
+      if (
+        track.status === TrackStatusEnum.Completed ||
+        track.status === TrackStatusEnum.Error
+      ) {
+        continue;
+      }
+      cancelled++;
+      this.cancelledTracks.add(track.id);
+      this.youtubeService.cancelDownload(track.id);
+      await this.removeJob(
+        this.trackSearchQueue,
+        `${SEARCH_JOB_PREFIX}${track.id}`,
+      );
+      await this.removeJob(
+        this.trackDownloadQueue,
+        `${DOWNLOAD_JOB_PREFIX}${track.id}`,
+      );
+      this.purgePartialFiles(track, playlist, tracks);
+      await this.update(track.id, {
+        status: TrackStatusEnum.New,
+        error: undefined,
+      });
+    }
+    this.logger.debug(
+      `Cancelled ${cancelled} in-progress tracks of playlist ${playlistId}`,
+    );
+    return { cancelled };
+  }
+
+  private purgePartialFiles(
+    track: TrackEntity,
+    playlist: PlaylistEntity | undefined,
+    siblings: TrackEntity[],
+  ): void {
+    try {
+      const filePath = this.getFolderName(track, playlist, siblings);
+      const dir = path.dirname(filePath);
+      if (!fs.existsSync(dir)) return;
+      for (const file of fs.readdirSync(dir)) {
+        if (
+          file.includes('.part') ||
+          file.endsWith('.ytdl') ||
+          file.includes('.part-Frag')
+        ) {
+          try {
+            fs.unlinkSync(resolve(dir, file));
+          } catch {}
+        }
+      }
+    } catch {}
   }
 
   async findOnYoutube(track: TrackEntity): Promise<void> {
@@ -190,6 +277,10 @@ export class TrackService {
       await this.update(currentTrack.id, updatedTrack);
       await this.enqueueDownload({ ...currentTrack, ...updatedTrack });
     } catch (err: any) {
+      if (isDownloadCancelled(err) || this.cancelledTracks.has(track.id)) {
+        this.logger.debug(`Search cancelled for track ${track.id}`);
+        return;
+      }
       this.logger.error(
         `Search error for ${currentTrack.artist} - ${currentTrack.name}: ${err?.message || err}`,
       );
@@ -217,7 +308,10 @@ export class TrackService {
     }
 
     const playlist = currentTrack.playlist || track.playlist;
-    const folderName = this.getFolderName(currentTrack, playlist);
+    const siblings = playlist
+      ? await this.getAllByPlaylist(playlist.id)
+      : undefined;
+    const folderName = this.getFolderName(currentTrack, playlist, siblings);
 
     // Reprise façon Seal : le fichier est déjà là (restart/retry), on saute.
     try {
@@ -237,6 +331,7 @@ export class TrackService {
       status: TrackStatusEnum.Downloading,
     });
     let error: string | undefined;
+    let cancelled = false;
     try {
       const dir = path.dirname(folderName);
       if (!fs.existsSync(dir)) {
@@ -244,10 +339,31 @@ export class TrackService {
       }
       await this.youtubeService.downloadAndFormat(currentTrack, folderName);
     } catch (err: any) {
-      this.logger.error(
-        `Download error for track ${currentTrack.id}: ${err?.message || err}`,
-      );
-      error = String(err?.message || err);
+      if (
+        isDownloadCancelled(err) ||
+        this.cancelledTracks.has(currentTrack.id)
+      ) {
+        cancelled = true;
+        this.logger.debug(`Download cancelled for track ${currentTrack.id}`);
+      } else {
+        this.logger.error(
+          `Download error for track ${currentTrack.id}: ${err?.message || err}`,
+        );
+        error = String(err?.message || err);
+      }
+    }
+    if (cancelled) {
+      // cancelPlaylist a normalement déjà remis le statut à New. Mais si ce
+      // job a démarré/après coup (statut repassé à Downloading par ce handler),
+      // ne pas laisser le track coincé en Downloading pour toujours.
+      const fresh = await this.get(currentTrack.id);
+      if (fresh?.status === TrackStatusEnum.Downloading) {
+        await this.update(currentTrack.id, {
+          status: TrackStatusEnum.New,
+          error: null as unknown as string,
+        });
+      }
+      return;
     }
     const updatedTrack: Partial<TrackEntity> = {
       status: error ? TrackStatusEnum.Error : TrackStatusEnum.Completed,
@@ -256,16 +372,40 @@ export class TrackService {
     await this.update(currentTrack.id, updatedTrack);
   }
 
-  getTrackFileName(track: TrackEntity): string {
-    const fileName = `${track.artist} - ${track.name}`;
-    return `${this.utilsService.stripFileIllegalChars(fileName) || 'untitled'}.${this.utilsService.getAudioFormat()}`;
+  /**
+   * Index d'un track parmi ceux de sa playlist dont le nom de fichier
+   * nettoyé est identique (ex. "AC/DC - X" et "AC-DC - X" -> même fichier).
+   * 0 = pas de collision, 1 = "(2)", 2 = "(3)"... Déterministe (tri par id).
+   */
+  getDuplicateIndex(track: TrackEntity, siblings?: TrackEntity[]): number {
+    if (!siblings?.length || !track.id) return 0;
+    const baseOf = (t: TrackEntity) =>
+      this.utilsService.stripFileIllegalChars(`${t.artist} - ${t.name}`);
+    const base = baseOf(track);
+    const sameName = siblings
+      .filter((t) => baseOf(t) === base)
+      .sort((a, b) => a.id - b.id);
+    const index = sameName.findIndex((t) => t.id === track.id);
+    return index > 0 ? index : 0;
   }
 
-  getFolderName(track: TrackEntity, playlist?: PlaylistEntity): string {
+  getTrackFileName(track: TrackEntity, duplicateIndex = 0): string {
+    const fileName = `${track.artist} - ${track.name}`;
+    const base =
+      this.utilsService.stripFileIllegalChars(fileName) || 'untitled';
+    const suffix = duplicateIndex > 0 ? ` (${duplicateIndex + 1})` : '';
+    return `${base}${suffix}.${this.utilsService.getAudioFormat()}`;
+  }
+
+  getFolderName(
+    track: TrackEntity,
+    playlist?: PlaylistEntity,
+    siblings?: TrackEntity[],
+  ): string {
     const playlistName = playlist?.name || 'default';
     return resolve(
       this.utilsService.getPlaylistFolderPath(playlistName),
-      this.getTrackFileName(track),
+      this.getTrackFileName(track, this.getDuplicateIndex(track, siblings)),
     );
   }
 }

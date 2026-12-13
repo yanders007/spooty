@@ -3,8 +3,13 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { PlaylistEntity } from './playlist.entity';
 import { TrackService } from '../track/track.service';
-import { WebSocketGateway, WebSocketServer } from '@nestjs/websockets';
-import { Server } from 'socket.io';
+import {
+  WebSocketGateway,
+  WebSocketServer,
+  OnGatewayConnection,
+} from '@nestjs/websockets';
+import { Server, Socket } from 'socket.io';
+import { rejectUnauthorizedSocket } from '../auth/api-token.guard';
 import * as fs from 'fs';
 import { Interval } from '@nestjs/schedule';
 import { TrackStatusEnum } from '../track/track.entity';
@@ -19,9 +24,13 @@ enum WsPlaylistOperation {
 
 @WebSocketGateway()
 @Injectable()
-export class PlaylistService {
+export class PlaylistService implements OnGatewayConnection {
   @WebSocketServer() io: Server;
   private readonly logger = new Logger(PlaylistService.name);
+
+  handleConnection(client: Socket): void {
+    rejectUnauthorizedSocket(client);
+  }
 
   constructor(
     @InjectRepository(PlaylistEntity)
