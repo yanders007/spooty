@@ -7,6 +7,22 @@ Retour : [[🏠 Index]] · **Nouvelle session ? Ajoute ton entrée en haut** (da
 
 ---
 
+## 2026-12-13 — Logs Render prod + instructions pour le prochain agent
+
+**Logs analysés (Render `https://spooty.onrender.com`, `2026-12-12 23:01–23:08 UTC`)** :
+- Build Docker ✅ (`yt-dlp --version` = `2026.12.06`, `nest build` + `ng build` OK), serveur démarré sur port `10000`.
+- `YoutubeService` : `No YouTube cookies provided. Proceeding with anonymous mode.`
+- Spotify : `get_access_token` 403 → token embed 429 → repli embed fonctionnel (pistes trouvées).
+- Recherche YouTube scorée ✅ (ex. `n439G1paqgc`, `X7wvRHknyBo`, etc.).
+- **Blocage au téléchargement** : `yt-dlp strategy [null]` échoue après ~61 s (`23:06:34` → `23:07:35`) avec :
+  `ERROR: [youtube] n439G1paqgc: Failed to extract any player response; please report this issue on https://github.com/yt-dlp/yt-dlp/issues?q= ...`
+
+**Vault mis à jour** :
+- Ajout de **Y10** dans [[03 - Bugs connus et état]] avec les causes identifiées.
+- Ajout d'un **guide étape par étape pour le prochain agent** dans [[07 - TODO et roadmap]].
+
+---
+
 ## 2026-12-11 — Analyse complète + correctifs longues playlists & démarrage (session Kilo)
 
 **Demande utilisateur** : « analyse et améliore, ça bug », puis « inspire-toi de Seal (JunkFood02/Seal), surtout pour les longues playlists », puis « fais un vault Obsidian pour que toute IA ait le contexte ».
