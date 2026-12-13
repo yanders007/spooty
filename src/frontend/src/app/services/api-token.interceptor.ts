@@ -1,14 +1,23 @@
 import { HttpInterceptorFn } from '@angular/common/http';
+import { getClientId } from './client-id';
 
 /**
- * Ajoute le header `x-api-token` à toutes les requêtes API quand un token
- * est stocké dans le localStorage (`SPOOTY_API_TOKEN`, bouton clé dans l'UI).
- * Sans token stocké (backend sans API_TOKEN), l'intercepteur est transparent.
+ * Ajoute les headers `x-client-id` (isolation par navigateur/appareil) et
+ * `x-api-token` (si `SPOOTY_API_TOKEN` est stocké dans le localStorage)
+ * à toutes les requêtes API.
  */
 export const apiTokenInterceptor: HttpInterceptorFn = (req, next) => {
-  const token = localStorage.getItem('SPOOTY_API_TOKEN');
-  if (!token || !req.url.startsWith('/api')) {
+  if (!req.url.startsWith('/api')) {
     return next(req);
   }
-  return next(req.clone({ setHeaders: { 'x-api-token': token } }));
+  const headers: Record<string, string> = {};
+  const clientId = getClientId();
+  if (clientId) {
+    headers['x-client-id'] = clientId;
+  }
+  const token = localStorage.getItem('SPOOTY_API_TOKEN');
+  if (token) {
+    headers['x-api-token'] = token;
+  }
+  return Object.keys(headers).length ? next(req.clone({ setHeaders: headers })) : next(req);
 };

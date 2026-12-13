@@ -7,6 +7,20 @@ Retour : [[🏠 Index]] · **Nouvelle session ? Ajoute ton entrée en haut** (da
 
 ---
 
+## 2026-12-13 (suite) — Optimisation RAM Render Free + recherche YouTube + isolation par appareil
+
+**Problèmes observés dans les logs Render (`2026-12-13 07:44–07:52 UTC`)** :
+- Cookies chargés (`115 cookies found`), mais l'instance Render Free (512 Mo RAM) a redémarré en plein téléchargement (OOM avec Deno + 2 recherches parallèles + Node + Redis).
+- Recherches `yt-search` échouées sur des titres avec espaces insécables `\u00A0` et mentions `(with ...)`, `FEAT. ...` (`family ties`, `LOVE.`).
+- Confidentialité : les playlists collées sur téléphone apparaissaient en temps réel sur PC (base partagée + `io.emit` global).
+
+**Correctifs appliqués** :
+- **RAM Render Free** : `YTDLP_JS_RUNTIME=node`, `SEARCH_CONCURRENCY=1`, `NODE_OPTIONS=--max-old-space-size=256` (`Dockerfile`, `.env.docker`, `render.yaml`), `--concurrent-fragments 2` dans `youtube.service.ts`.
+- **Recherche YouTube** : `buildSearchQueries()` normalise `\u00A0` et génère une requête simplifiée sans `(feat./with/...)` + repli automatique vers `yt-dlp` (`ytsearch10:`) si `yts` renvoie 0 résultat.
+- **Isolation par navigateur/appareil** : `clientId` UUID généré en `localStorage` (`client-id.ts`), envoyé via `x-client-id` (HTTP), `?clientId=` (download) et Socket.IO `auth.clientId` → filtrage DB (`PlaylistEntity.clientId`), vérification d'ownership sur les routes, et rooms Socket.IO `client:<clientId>` (`shared/client-id.ts`).
+
+---
+
 ## 2026-12-13 — Y10 corrigé + annulation/progression/auth + bug retry trouvé en runtime
 
 **Fait (code)** :

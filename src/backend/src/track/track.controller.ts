@@ -2,9 +2,11 @@ import {
   Controller,
   Delete,
   Get,
+  Headers,
   NotFoundException,
   Param,
   Post,
+  Query,
   Res,
   StreamableFile,
 } from '@nestjs/common';
@@ -13,6 +15,7 @@ import { createReadStream, existsSync } from 'fs';
 import type { Response } from 'express';
 import { ConfigService } from '@nestjs/config';
 import { TrackEntity } from './track.entity';
+import { normalizeClientId } from '../shared/client-id';
 
 @Controller('track')
 export class TrackController {
@@ -22,17 +25,32 @@ export class TrackController {
   ) {}
 
   @Get('playlist/:id')
-  getAllByPlaylist(@Param('id') playlistId: number): Promise<TrackEntity[]> {
-    return this.service.getAllByPlaylist(playlistId);
+  getAllByPlaylist(
+    @Param('id') playlistId: number,
+    @Headers('x-client-id') rawClientId?: string,
+  ): Promise<TrackEntity[]> {
+    return this.service.getAllByPlaylist(
+      Number(playlistId),
+      normalizeClientId(rawClientId),
+    );
   }
 
   @Get('download/:id')
   async getFile(
     @Res({ passthrough: true }) res: Response,
     @Param('id') id: number,
+    @Headers('x-client-id') rawHeaderClientId?: string,
+    @Query('clientId') rawQueryClientId?: string,
   ): Promise<StreamableFile> {
-    const track = await this.service.get(id);
-    if (!track) {
+    const clientId =
+      normalizeClientId(rawHeaderClientId) ?? normalizeClientId(rawQueryClientId);
+    const track = await this.service.get(Number(id));
+    if (
+      !track ||
+      (clientId &&
+        track.playlist?.clientId &&
+        track.playlist.clientId !== clientId)
+    ) {
       throw new NotFoundException(`Track with id ${id} not found`);
     }
     const siblings = track.playlist
@@ -68,19 +86,29 @@ export class TrackController {
   }
 
   @Delete(':id')
-  remove(@Param('id') id: number): Promise<void> {
-    return this.service.remove(id);
+  remove(
+    @Param('id') id: number,
+    @Headers('x-client-id') rawClientId?: string,
+  ): Promise<void> {
+    return this.service.remove(Number(id), normalizeClientId(rawClientId));
   }
 
   @Get('retry/:id')
-  retry(@Param('id') id: number): Promise<void> {
-    return this.service.retry(Number(id));
+  retry(
+    @Param('id') id: number,
+    @Headers('x-client-id') rawClientId?: string,
+  ): Promise<void> {
+    return this.service.retry(Number(id), normalizeClientId(rawClientId));
   }
 
   @Post('playlist/:id/cancel')
   cancelPlaylist(
     @Param('id') playlistId: number,
+    @Headers('x-client-id') rawClientId?: string,
   ): Promise<{ cancelled: number }> {
-    return this.service.cancelPlaylist(Number(playlistId));
+    return this.service.cancelPlaylist(
+      Number(playlistId),
+      normalizeClientId(rawClientId),
+    );
   }
 }

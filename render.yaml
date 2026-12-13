@@ -32,9 +32,13 @@ services:
       - key: API_TOKEN
         sync: false
       - key: YTDLP_JS_RUNTIME
-        value: deno,node
+        value: node
       - key: YTDLP_REMOTE_COMPONENTS
         value: ejs:github
+      - key: SEARCH_CONCURRENCY
+        value: 1
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=256
 # NOTE persistent disk (paid plans only, free plan has NO disk):
 # add a disk mounted at /spooty/dist/backend/data, then set
 #   DB_PATH=./data/db.sqlite

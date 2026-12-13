@@ -21,6 +21,9 @@ export class PlaylistEntity {
   @Column({ nullable: true })
   createdAt?: number;
 
+  @Column({ nullable: true })
+  clientId?: string;
+
   @OneToMany(() => TrackEntity, (track) => track.playlist)
   tracks?: TrackEntity[];
 }

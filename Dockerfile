@@ -52,6 +52,8 @@ RUN mkdir -p /spooty/dist/backend/downloads /spooty/dist/backend/config \
 # Switch to non-root user
 USER spooty
 
+ENV NODE_OPTIONS="--max-old-space-size=256"
+
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

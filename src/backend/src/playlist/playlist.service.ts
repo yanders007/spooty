@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { PlaylistEntity } from './playlist.entity';
@@ -9,7 +9,7 @@ import {
   OnGatewayConnection,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { rejectUnauthorizedSocket } from '../auth/api-token.guard';
+import { emitToClient, joinClientRoom } from '../shared/client-id';
 import * as fs from 'fs';
 import { Interval } from '@nestjs/schedule';
 import { TrackStatusEnum } from '../track/track.entity';
@@ -29,7 +29,7 @@ export class PlaylistService implements OnGatewayConnection {
   private readonly logger = new Logger(PlaylistService.name);
 
   handleConnection(client: Socket): void {
-    rejectUnauthorizedSocket(client);
+    joinClientRoom(client);
   }
 
   constructor(
@@ -51,9 +51,18 @@ export class PlaylistService implements OnGatewayConnection {
     return this.repository.findOneBy({ id });
   }
 
-  async remove(id: number): Promise<void> {
+  async assertOwner(id: number, clientId?: string): Promise<PlaylistEntity> {
+    const existing = await this.findOne(id);
+    if (!existing || (clientId && existing.clientId && existing.clientId !== clientId)) {
+      throw new NotFoundException(`Playlist ${id} not found`);
+    }
+    return existing;
+  }
+
+  async remove(id: number, clientId?: string): Promise<void> {
+    const existing = await this.assertOwner(id, clientId);
     await this.repository.delete(id);
-    this.io?.emit(WsPlaylistOperation.Delete, { id });
+    emitToClient(this.io, existing.clientId, WsPlaylistOperation.Delete, { id });
   }
 
   private toTrackEntities(tracks: SpotifyTrack[]) {
@@ -94,17 +103,27 @@ export class PlaylistService implements OnGatewayConnection {
       ...playlist,
       createdAt: playlist.createdAt || Date.now(),
     });
-    this.io?.emit(WsPlaylistOperation.New, savedPlaylist);
+    emitToClient(this.io, savedPlaylist.clientId, WsPlaylistOperation.New, savedPlaylist);
     return savedPlaylist;
   }
 
-  async update(id: number, playlist: Partial<PlaylistEntity>): Promise<void> {
+  async update(
+    id: number,
+    playlist: Partial<PlaylistEntity>,
+    clientId?: string,
+  ): Promise<void> {
+    if (clientId) {
+      await this.assertOwner(id, clientId);
+    }
     await this.repository.update(id, playlist);
     const dbPlaylist = await this.findOne(id);
-    this.io?.emit(WsPlaylistOperation.Update, dbPlaylist);
+    emitToClient(this.io, dbPlaylist?.clientId, WsPlaylistOperation.Update, dbPlaylist);
   }
 
-  async retryFailedOfPlaylist(id: number): Promise<void> {
+  async retryFailedOfPlaylist(id: number, clientId?: string): Promise<void> {
+    if (clientId) {
+      await this.assertOwner(id, clientId);
+    }
     const tracks = await this.trackService.getAllByPlaylist(id);
     for (const track of tracks) {
       if (track.status === TrackStatusEnum.Error) {

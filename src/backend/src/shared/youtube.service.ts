@@ -347,50 +347,109 @@ export class YoutubeService {
   }
 
   /**
+   * Construit des requêtes de recherche YouTube du plus précis au plus simple :
+   * 1) Artiste(s) - Titre (espaces insécables \u00A0 normalisés)
+   * 2) 1er artiste - Titre sans mentions (feat./with/album) si différent
+   */
+  buildSearchQueries(artist: string, name: string): string[] {
+    const cleanSpaces = (s: string) =>
+      (s ?? '').replace(/[\u00A0\s]+/g, ' ').trim();
+    const rawArtist = cleanSpaces(artist);
+    const rawName = cleanSpaces(name);
+
+    const primaryArtist = cleanSpaces(
+      rawArtist.split(/,|&|\b(?:feat\.?|ft\.?|with|x)\b/i)[0] ?? rawArtist,
+    );
+    const simplifiedName = cleanSpaces(
+      rawName
+        .replace(/[\[(](?:feat\.?|ft\.?|with)\b[^\])]*[\])]/gi, '')
+        .replace(/\b(?:feat\.?|ft\.?)\b[^-]*$/gi, '')
+        .replace(/\s+-\s+.*$/, ''),
+    );
+
+    const queries = [
+      `${rawArtist} - ${rawName}`,
+      `${primaryArtist} - ${simplifiedName || rawName}`,
+    ].filter((q) => q !== ' - ' && q.length > 2);
+
+    return Array.from(new Set(queries));
+  }
+
+  /**
    * Recherche YouTube avec scoring : ne prend pas aveuglément videos[0]
    * (karaokés, covers, boucles de 10 h...). Bonus titre/artiste/durée,
    * pénalités sur les variantes indésirables.
    * Moteur : SEARCH_ENGINE=yts (défaut, yt-search) ou ytdlp (binaire yt-dlp).
+   * En mode yts, retente avec une requête simplifiée puis repli yt-dlp si 0 résultat.
    */
   async findOnYoutubeOne(
     artist: string,
     name: string,
     durationMs?: number,
   ): Promise<string> {
-    const query = `${artist} - ${name}`;
-    this.logger.debug(`Searching "${query}" on YT`);
+    const queries = this.buildSearchQueries(artist, name);
+    const primaryQuery = queries[0];
+    this.logger.debug(`Searching "${primaryQuery}" on YT`);
     const engine = (
       this.envValue(EnvironmentEnum.SEARCH_ENGINE) ?? 'yts'
     ).toLowerCase();
-    // yt-dlp à froid (deno + EJS distant) peut dépasser 30 s : 60 s par défaut.
+    // yt-dlp à froid (EJS distant) peut dépasser 30 s : 60 s par défaut.
     const timeoutMs = parsePositiveInt(
       this.envValue(EnvironmentEnum.SEARCH_TIMEOUT_MS),
       engine === 'ytdlp' ? 60_000 : 30_000,
     );
 
-    let candidates: VideoCandidate[];
-    try {
-      candidates =
-        engine === 'ytdlp'
-          ? await this.searchWithYtDlp(query, timeoutMs)
-          : await this.searchWithYts(query, timeoutMs);
-    } catch (err: any) {
-      if (engine === 'ytdlp') {
-        throw err;
+    let candidates: VideoCandidate[] = [];
+    let lastError: any;
+
+    for (const q of queries) {
+      try {
+        const res =
+          engine === 'ytdlp'
+            ? await this.searchWithYtDlp(q, timeoutMs)
+            : await this.searchWithYts(q, timeoutMs);
+        if (res.length) {
+          candidates = res;
+          break;
+        }
+      } catch (err: any) {
+        lastError = err;
       }
-      throw err;
     }
+
+    // Repli automatique sur yt-dlp si yts n'a rien trouvé (ou a échoué)
+    if (!candidates.length && engine !== 'ytdlp') {
+      const fallbackQuery = queries[queries.length - 1] ?? primaryQuery;
+      const ytdlpTimeout = parsePositiveInt(
+        this.envValue(EnvironmentEnum.SEARCH_TIMEOUT_MS),
+        60_000,
+      );
+      try {
+        this.logger.debug(
+          `yts returned no results for "${primaryQuery}", trying yt-dlp fallback ("${fallbackQuery}")`,
+        );
+        candidates = await this.searchWithYtDlp(fallbackQuery, ytdlpTimeout);
+      } catch (err: any) {
+        this.logger.debug(
+          `yt-dlp search fallback failed for "${fallbackQuery}": ${err?.message || err}`,
+        );
+      }
+    }
+
     candidates = candidates.slice(0, 10);
     if (!candidates.length) {
-      throw new Error(`No YouTube video found for "${query}"`);
+      if (lastError) {
+        throw lastError;
+      }
+      throw new Error(`No YouTube video found for "${primaryQuery}"`);
     }
 
     const best = this.pickBestCandidate(candidates, artist, name, durationMs);
     if (!best?.url) {
-      throw new Error(`No usable YouTube video found for "${query}"`);
+      throw new Error(`No usable YouTube video found for "${primaryQuery}"`);
     }
     this.logger.debug(
-      `Found "${query}" -> ${best.url} (score ${Math.round(best.score)}, "${best.title}")`,
+      `Found "${primaryQuery}" -> ${best.url} (score ${Math.round(best.score)}, "${best.title}")`,
     );
     return best.url;
   }
@@ -730,7 +789,7 @@ export class YoutubeService {
           archivePath,
           '--continue',
           '--concurrent-fragments',
-          '4',
+          '2',
           '--retries',
           '3',
           '--fragment-retries',

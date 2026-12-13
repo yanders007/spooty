@@ -107,4 +107,25 @@ describe('YoutubeService', () => {
     service.clearCancelled('42' as any);
     expect(service.isCancelled(42)).toBe(false);
   });
+
+  it('buildSearchQueries normalizes NBSP and creates simplified fallback without feat/with', () => {
+    const service = makeService();
+    const queries = service.buildSearchQueries(
+      'Baby Keem,\u00A0Kendrick Lamar',
+      'family ties (with Kendrick Lamar)',
+    );
+    expect(queries).toEqual([
+      'Baby Keem, Kendrick Lamar - family ties (with Kendrick Lamar)',
+      'Baby Keem - family ties',
+    ]);
+
+    const queries2 = service.buildSearchQueries(
+      'Kendrick Lamar,\u00A0Zacari',
+      'LOVE. FEAT. ZACARI.',
+    );
+    expect(queries2).toEqual([
+      'Kendrick Lamar, Zacari - LOVE. FEAT. ZACARI.',
+      'Kendrick Lamar - LOVE.',
+    ]);
+  });
 });

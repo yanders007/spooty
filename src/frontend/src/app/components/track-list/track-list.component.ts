@@ -3,6 +3,7 @@ import {CommonModule, NgFor, NgSwitch, NgSwitchCase} from "@angular/common";
 import {TrackService} from "../../services/track.service";
 import {BehaviorSubject, combineLatest, map, Observable} from "rxjs";
 import {Track, TrackStatusEnum} from "../../models/track";
+import {getClientId} from "../../services/client-id";
 
 const PAGE_SIZE = 100;
 
@@ -41,10 +42,15 @@ export class TrackListComponent {
   trackById = (_index: number, track: Track): number => track.id;
 
   private readonly apiToken = localStorage.getItem('SPOOTY_API_TOKEN') ?? '';
+  private readonly clientId = getClientId();
 
   downloadHref(track: Track): string {
     const base = `/api/track/download/${track.id}`;
-    return this.apiToken ? `${base}?token=${encodeURIComponent(this.apiToken)}` : base;
+    const params = new URLSearchParams();
+    if (this.apiToken) params.set('token', this.apiToken);
+    if (this.clientId) params.set('clientId', this.clientId);
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
   }
 
   showAll(): void {

@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { TrackEntity, TrackStatusEnum } from './track.entity';
@@ -12,7 +12,7 @@ import {
   OnGatewayConnection,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { rejectUnauthorizedSocket } from '../auth/api-token.guard';
+import { emitToClient, joinClientRoom } from '../shared/client-id';
 import { UtilsService } from '../shared/utils.service';
 import { Queue } from 'bullmq';
 import { InjectQueue } from '@nestjs/bullmq';
@@ -35,9 +35,10 @@ export class TrackService implements OnGatewayConnection {
   @WebSocketServer() io: Server;
   private readonly logger = new Logger(TrackService.name);
   private readonly cancelledTracks = new Set<number>();
+  private readonly trackClientMap = new Map<number, string>();
 
   handleConnection(client: Socket): void {
-    rejectUnauthorizedSocket(client);
+    joinClientRoom(client);
   }
 
   constructor(
@@ -50,12 +51,16 @@ export class TrackService implements OnGatewayConnection {
   ) {
     // Progression fine yt-dlp -> WS (le front met à jour la barre sans recharger le track).
     this.youtubeService.onProgress = (trackId: number, percent: number) => {
-      this.emit(WsTrackOperation.Progress, { id: trackId, percent });
+      this.emit(
+        WsTrackOperation.Progress,
+        { id: trackId, percent },
+        this.trackClientMap.get(trackId),
+      );
     };
   }
 
-  private emit(event: string, payload: any): void {
-    this.io?.emit(event, payload);
+  private emit(event: string, payload: any, clientId?: string): void {
+    emitToClient(this.io, clientId, event, payload);
   }
 
   private withPlaylistId(track: TrackEntity): any {
@@ -72,9 +77,9 @@ export class TrackService implements OnGatewayConnection {
     return this.repository.find({ where, relations });
   }
 
-  getAllByPlaylist(id: number): Promise<TrackEntity[]> {
+  getAllByPlaylist(id: number, clientId?: string): Promise<TrackEntity[]> {
     return this.repository.find({
-      where: { playlist: { id } },
+      where: clientId ? { playlist: { id, clientId } } : { playlist: { id } },
       order: { id: 'ASC' },
     });
   }
@@ -83,9 +88,22 @@ export class TrackService implements OnGatewayConnection {
     return this.repository.findOne({ where: { id }, relations: ['playlist'] });
   }
 
-  async remove(id: number): Promise<void> {
+  async remove(id: number, clientId?: string): Promise<void> {
+    const existing = await this.get(Number(id));
+    if (
+      clientId &&
+      existing?.playlist?.clientId &&
+      existing.playlist.clientId !== clientId
+    ) {
+      throw new NotFoundException(`Track ${id} not found`);
+    }
+    this.trackClientMap.delete(Number(id));
     await this.repository.delete(id);
-    this.emit(WsTrackOperation.Delete, { id });
+    this.emit(
+      WsTrackOperation.Delete,
+      { id },
+      existing?.playlist?.clientId,
+    );
   }
 
   /** Supprime un éventuel ancien job (failed/completed) pour ne pas bloquer le nouvel ajout BullMQ. */
@@ -115,10 +133,17 @@ export class TrackService implements OnGatewayConnection {
       playlist,
     });
     await this.enqueueSearch(savedTrack);
-    this.emit(WsTrackOperation.New, {
-      track: this.withPlaylistId(savedTrack),
-      playlistId: playlist?.id,
-    });
+    if (playlist?.clientId) {
+      this.trackClientMap.set(savedTrack.id, playlist.clientId);
+    }
+    this.emit(
+      WsTrackOperation.New,
+      {
+        track: this.withPlaylistId(savedTrack),
+        playlistId: playlist?.id,
+      },
+      playlist?.clientId,
+    );
   }
 
   /**
@@ -159,10 +184,20 @@ export class TrackService implements OnGatewayConnection {
       })),
     );
 
-    this.emit(WsTrackOperation.BatchNew, {
-      tracks: saved.map((t) => this.withPlaylistId(t)),
-      playlistId: playlist.id,
-    });
+    if (playlist.clientId) {
+      for (const track of saved) {
+        this.trackClientMap.set(track.id, playlist.clientId);
+      }
+    }
+
+    this.emit(
+      WsTrackOperation.BatchNew,
+      {
+        tracks: saved.map((t) => this.withPlaylistId(t)),
+        playlistId: playlist.id,
+      },
+      playlist.clientId,
+    );
     return saved;
   }
 
@@ -171,18 +206,28 @@ export class TrackService implements OnGatewayConnection {
     // Toujours émettre le track complet (avec id + playlistId) :
     // un payload partiel sans id corrompt le store du frontend.
     const full = await this.get(id);
+    const clientId =
+      full?.playlist?.clientId ?? this.trackClientMap.get(Number(id));
     this.emit(
       WsTrackOperation.Update,
       full ? this.withPlaylistId(full) : { ...track, id },
+      clientId,
     );
   }
 
-  async retry(id: number): Promise<void> {
+  async retry(id: number, clientId?: string): Promise<void> {
     // @Param Express arrive en string : sans coercion, les Set/Map
     // indexés par id (nombre, depuis la DB) ne matchent jamais.
     id = Number(id);
     const track = await this.get(id);
     if (!track) return;
+    if (
+      clientId &&
+      track.playlist?.clientId &&
+      track.playlist.clientId !== clientId
+    ) {
+      throw new NotFoundException(`Track ${id} not found`);
+    }
     this.cancelledTracks.delete(id);
     this.youtubeService.clearCancelled(id);
     await this.enqueueSearch(track);
@@ -195,9 +240,12 @@ export class TrackService implements OnGatewayConnection {
    * `.part`, et remet les tracks non terminés à New (retry unitaire possible).
    * Les titres déjà Completed ne sont pas touchés.
    */
-  async cancelPlaylist(playlistId: number): Promise<{ cancelled: number }> {
+  async cancelPlaylist(
+    playlistId: number,
+    clientId?: string,
+  ): Promise<{ cancelled: number }> {
     playlistId = Number(playlistId);
-    const tracks = await this.getAllByPlaylist(playlistId);
+    const tracks = await this.getAllByPlaylist(playlistId, clientId);
     const playlist = tracks[0]
       ? (await this.get(tracks[0].id))?.playlist
       : undefined;
@@ -308,6 +356,9 @@ export class TrackService implements OnGatewayConnection {
     }
 
     const playlist = currentTrack.playlist || track.playlist;
+    if (playlist?.clientId) {
+      this.trackClientMap.set(currentTrack.id, playlist.clientId);
+    }
     const siblings = playlist
       ? await this.getAllByPlaylist(playlist.id)
       : undefined;
