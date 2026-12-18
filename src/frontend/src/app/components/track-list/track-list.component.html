@@ -1,4 +1,22 @@
 <ng-container *ngIf="visibleTracks$ | async as vm">
+  <!-- Filtres pour les longues playlists : recherche + statut, sans surcharger le DOM. -->
+  <div class="panel-block is-flex is-flex-wrap-wrap is-align-items-center" style="gap:.5rem;">
+    <input
+      class="input is-small"
+      style="max-width: 280px;"
+      type="search"
+      placeholder="Filtrer par artiste ou titre..."
+      [value]="filterText$ | async"
+      (input)="onFilterText($any($event.target).value)" />
+    <div class="select is-small">
+      <select [value]="(filterStatus$ | async) ?? 'all'" (change)="onFilterStatus($any($event.target).value)">
+        <option *ngFor="let s of filterStatuses" [value]="s.value">{{ s.label }}</option>
+      </select>
+    </div>
+    <span class="is-size-7 has-text-grey">
+      {{ vm.matching }} / {{ vm.total }} titres
+    </span>
+  </div>
   <div class="panel-block is-flex is-justify-content-space-between" *ngFor="let track of vm.visible; trackBy: trackById">
     <div>
       <span>{{ track.artist }} - {{ track.name }}</span>&nbsp;
@@ -37,7 +55,10 @@
       </ng-container>
     </div>
   </div>
+  <p *ngIf="vm.total > 0 && vm.matching === 0" class="panel-block has-text-grey">
+    Aucun titre ne correspond au filtre.
+  </p>
   <button *ngIf="vm.remaining > 0" class="button is-small is-fullwidth" (click)="showAll()">
-    Afficher les {{ vm.remaining }} titres restants ({{ vm.total }} au total)
+    Afficher les {{ vm.remaining }} titres restants ({{ vm.matching }} correspondants)
   </button>
 </ng-container>

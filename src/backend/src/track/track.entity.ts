@@ -24,6 +24,10 @@ export class TrackEntity {
   @Column()
   spotifyUrl: string;
 
+  /** URI Spotify (`spotify:track:<id>`) : clé de déduplication immuable. */
+  @Column({ nullable: true })
+  spotifyUri?: string;
+
   @Column({ nullable: true })
   youtubeUrl?: string;
 

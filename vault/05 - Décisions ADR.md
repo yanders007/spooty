@@ -46,3 +46,21 @@ Retour : [[🏠 Index]] · Une décision = un paragraphe daté : contexte → d�
 - **Contexte** : concurrency 1 + pauses fixes (800 ms recherche, 1,5 s download) rendaient les grosses playlists quasi impossibles, mais monter la concurrence sur Render free (512 Mo) risque l'OOM-kill (yt-dlp+ffmpeg par job).
 - **Décision** : `SEARCH_CONCURRENCY=2`, `DOWNLOAD_CONCURRENCY=1` par défaut, pauses devenues optionnelles (`*_DELAY_MS`, défauts légers), le tout documenté. `yt-dlp --sleep-requests 1` espace les requêtes YouTube côté client.
 - **Conséquences** : sûr par défaut sur Render, débridable en local/VPS via env.
+
+## ADR-8 (2026-12-18) — Dédup par URI Spotify, texte normalisé en repli, désactivable
+
+- **Contexte** : les doublons venaient de 3 sources : même titre en double dans un batch Spotify, re-création de la même playlist (double POST/re-clic/job horaire concurrent), variantes d'écriture (accents, casse, "AC/DC" vs "ACDC"). L'ancienne clé `artist|name|spotifyUrl` en minuscules brutes laissait passer presque tout ça.
+- **Décision** : clé de dédup = URI Spotify (`spotify:track:<id>`, colonne `spotifyUri` ajoutée, `synchronize: true` fait la migration) ; repli = texte normalisé sans accents/case/ponctuation/séparateurs. Comparaison par **toutes** les clés d'un titre pour rester compatible avec les anciennes lignes en DB. La dédup s'applique dans le batch ET contre la DB ; `ALLOW_DUPLICATES=true` rétablit l'ancien comportement (ex. pour télécharger 2 versions d'un même titre).
+- **Conséquences** : une playlist de 400 titres re-postée ne crée plus rien ; le job horaire ne peut plus créer de doublon même s'il tourne en parallèle d'un POST. Un même titre présent 2 fois intentionnellement dans une playlist Spotify n'est créé qu'une fois (choix assumé : l'utilisateur veut limiter les doublons).
+
+## ADR-9 (2026-12-18) — Réutiliser une playlist existante au lieu de la dupliquer
+
+- **Contexte** : POST de la même URL Spotify par le même client créait une 2e playlist complète (nouveau fetch + recherche + téléchargement de tout) : le premier producteur de doublons massifs.
+- **Décision** : `PlaylistService.create` détecte une playlist existante avec la même `spotifyUrl` **et le même `clientId`** (jamais sans ça, on ne vole pas la playlist d'un autre client) et appelle `syncPlaylistTracks` : nom mis à jour, erreur effacée, titres manquants créés (dédup ADR-8), WS `playlistUpdate`.
+- **Conséquences** : re-cliquer sur une playlist rafraîchit au lieu de dupliquer. Les usages sans clientId (API, vieux front) gardent l'ancien comportement pour ne rien casser.
+
+## ADR-10 (2026-12-18) — Reprise automatique au boot des tracks interrompus
+
+- **Contexte** : Render redémarre souvent (OOM, redéploiement) ; si Redis est vidé en même temps, les jobs disparaissent et les tracks restent en Searching/Queued/Downloading pour toujours — sur une playlist de 400 titres, l'utilisateur devait retyper chaque titre à la main.
+- **Décision** : au boot (`onApplicationBootstrap`, +2 s pour laisser BullMQ se connecter), `recoverInterruptedTracks()` ré-enfile tout track non terminé : téléchargement direct si `youtubeUrl` est déjà connu, sinon recherche. Le skip-if-exists + archive (ADR-5) garantissent qu'on ne retélécharge pas ce qui est déjà là.
+- **Conséquences** : un restart ne coûte plus rien ; idempotent (les jobs retirés/ajoutés proprement). Seul coût : 1 requête SQLite au boot.

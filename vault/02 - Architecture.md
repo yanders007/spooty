@@ -18,6 +18,8 @@ src/backend/src/
     utils.service.ts       chemin dossier playlist + nettoyage noms de fichiers
     spotify.service.ts     métadonnées Spotify (pagination >100 + fallback embed)
     youtube.service.ts     recherche YT scorée + téléchargement yt-dlp (execFile) / fallback ytdl-core
+    track-key.ts           clés de dédup (URI Spotify + texte normalisé) — anti-doublons
+    zip-stream.ts          writer ZIP streaming (téléchargement playlist en 1 fichier)
   playlist/  entity, service (création bulk, job horaire), controller, module
   track/     entity (statuts), service (recherche/download/retry), 2 processors BullMQ, controller
 src/frontend/src/app/
@@ -34,16 +36,23 @@ vault/                     CE VAULT Obsidian (contexte IA/humain) — ne pas sup
 ```
 POST /api/playlist {spotifyUrl}
   → PlaylistService.create()
-      → SpotifyService.getPlaylistDetail()   (titre + TOUS les titres, pagination si >100)
-      → INSERT playlist (TypeORM)
-      → TrackService.createMany()            (UN insert bulk + addBulk file "recherche")
-      → WS: playlistNew + tracksNew (batch unique)
+      → si playlist existante (même spotifyUrl + même clientId) :
+          syncPlaylistTracks() → maj nom/erreur + createMany (dédup) + WS playlistUpdate — PAS de duplication
+      → sinon :
+          SpotifyService.getPlaylistDetail()   (titre + TOUS les titres, pagination si >100)
+          INSERT playlist (TypeORM)
+          TrackService.createMany()            (dédup batch+DB, INSERT/addBulk/WS par chunks)
+          WS: playlistNew + tracksNew (par chunks de 150)
   → réponse HTTP immédiate (ne pas attendre les téléchargements !)
 
 File track-search-processor (BullMQ, défaut conc. 2)
   → TrackService.findOnYoutube(track)
       → YoutubeService.findOnYoutubeOne(artist, name, durationMs)  (yt-search + scoring, timeout)
       → status Queued + add file "download" (jobId dédupliqué, ancien job retiré)
+
+Reprise au boot (TrackService.onApplicationBootstrap, +2 s) :
+  → recoverInterruptedTracks() : tracks Searching/Queued/Downloading ré-enfilés
+    (download direct si youtubeUrl connu, sinon recherche) — rien ne reste coincé.
 
 File track-download-processor (BullMQ, défaut conc. 1)
   → TrackService.downloadFromYoutube(track)
@@ -72,7 +81,7 @@ Spotify, compare avec la DB (Set en mémoire, pas N requêtes), crée les nouvea
 ## Modèle de données
 
 - `PlaylistEntity` : id, name (nullable), spotifyUrl, error, active (abonnement), createdAt, tracks[]
-- `TrackEntity` : id, artist, name, spotifyUrl, youtubeUrl, status (enum numérique 0..5 : New, Searching, Queued, Downloading, Completed, Error), error, createdAt, playlist (ManyToOne, CASCADE)
+- `TrackEntity` : id, artist, name, spotifyUrl, spotifyUri (URI Spotify, clé de dédup), youtubeUrl, status (enum numérique 0..5 : New, Searching, Queued, Downloading, Completed, Error), error, createdAt, playlist (ManyToOne, CASCADE)
 - Fichiers : `<DOWNLOADS_PATH>/<playlist nettoyée>/<artiste> - <titre>.<FORMAT>`
 
 ## Files Redis

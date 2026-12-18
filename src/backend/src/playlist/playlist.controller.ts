@@ -17,7 +17,9 @@ export class PlaylistController {
   constructor(private readonly service: PlaylistService) {}
 
   @Get()
-  getAll(@Headers('x-client-id') rawClientId?: string): Promise<PlaylistEntity[]> {
+  getAll(
+    @Headers('x-client-id') rawClientId?: string,
+  ): Promise<PlaylistEntity[]> {
     const clientId = normalizeClientId(rawClientId);
     return this.service.findAll({}, clientId ? { clientId } : undefined);
   }
@@ -37,7 +39,9 @@ export class PlaylistController {
     @Body() playlist: Partial<PlaylistEntity>,
     @Headers('x-client-id') rawClientId?: string,
   ): Promise<void> {
-    const { clientId: _ignored, ...safeBody } = playlist;
+    // Le clientId ne peut pas être changé par le body : il vient des headers.
+    const safeBody = { ...playlist } as Partial<PlaylistEntity>;
+    delete safeBody.clientId;
     return this.service.update(
       Number(id),
       safeBody,

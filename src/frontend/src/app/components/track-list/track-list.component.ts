@@ -7,6 +7,15 @@ import {getClientId} from "../../services/client-id";
 
 const PAGE_SIZE = 100;
 
+/** Normalise pour la recherche : accents/casse/ponctuation insensibles. */
+function normalizeForFilter(text: string): string {
+  return (text ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
 @Component({
     selector: 'app-track-list',
     imports: [CommonModule, NgFor, NgSwitch, NgSwitchCase],
@@ -17,22 +26,53 @@ const PAGE_SIZE = 100;
 export class TrackListComponent {
 
   private visibleLimit$ = new BehaviorSubject<number>(PAGE_SIZE);
+  // Publics : utilisés dans le template (inputs de filtre).
+  filterText$ = new BehaviorSubject<string>('');
+  filterStatus$ = new BehaviorSubject<TrackStatusEnum | 'all'>('all');
+
+  filterStatuses: Array<{ value: TrackStatusEnum | 'all'; label: string }> = [
+    {value: 'all', label: 'Tous'},
+    {value: TrackStatusEnum.Error, label: 'Erreurs'},
+    {value: TrackStatusEnum.Completed, label: 'Terminés'},
+    {value: TrackStatusEnum.Downloading, label: 'En cours'},
+    {value: TrackStatusEnum.Searching, label: 'Recherche'},
+    {value: TrackStatusEnum.Queued, label: 'En file'},
+    {value: TrackStatusEnum.New, label: 'Nouveaux'},
+  ];
 
   @Input() set playlistId(value: number) {
     this.visibleLimit$.next(PAGE_SIZE);
+    this.filterText$.next('');
+    this.filterStatus$.next('all');
     const tracks$ = this.service.getAllByPlaylist(value);
     this.tracks$ = tracks$;
     // Rendu limité : une playlist de 1000 titres ne crée pas 1000 lignes DOM.
-    this.visibleTracks$ = combineLatest([tracks$, this.visibleLimit$]).pipe(
-      map(([tracks, limit]) => ({
-        visible: tracks.slice(0, limit),
-        total: tracks.length,
-        remaining: Math.max(0, tracks.length - limit),
-      })),
+    // Filtre texte + statut appliqués AVANT la limite -> on cherche/filtre
+    // dans toute la playlist, même si seuls 100 titres sont rendus.
+    this.visibleTracks$ = combineLatest([
+      tracks$,
+      this.visibleLimit$,
+      this.filterText$,
+      this.filterStatus$,
+    ]).pipe(
+      map(([tracks, limit, text, status]) => {
+        const needle = normalizeForFilter(text);
+        const filtered = tracks.filter((track) => {
+          if (status !== 'all' && track.status !== status) return false;
+          if (!needle) return true;
+          return normalizeForFilter(`${track.artist} ${track.name}`).includes(needle);
+        });
+        return {
+          visible: filtered.slice(0, limit),
+          total: tracks.length,
+          matching: filtered.length,
+          remaining: Math.max(0, filtered.length - limit),
+        };
+      }),
     );
   }
   tracks$!: Observable<Track[]>;
-  visibleTracks$!: Observable<{visible: Track[]; total: number; remaining: number}>;
+  visibleTracks$!: Observable<{visible: Track[]; total: number; matching: number; remaining: number}>;
   trackStatuses = TrackStatusEnum;
 
   constructor(
@@ -51,6 +91,17 @@ export class TrackListComponent {
     if (this.clientId) params.set('clientId', this.clientId);
     const qs = params.toString();
     return qs ? `${base}?${qs}` : base;
+  }
+
+  onFilterText(value: string): void {
+    this.filterText$.next(value);
+    this.visibleLimit$.next(PAGE_SIZE);
+  }
+
+  onFilterStatus(value: string): void {
+    // <select> renvoie des strings ; les statuts sont des enum numériques.
+    this.filterStatus$.next(value === 'all' ? 'all' : (Number(value) as TrackStatusEnum));
+    this.visibleLimit$.next(PAGE_SIZE);
   }
 
   showAll(): void {

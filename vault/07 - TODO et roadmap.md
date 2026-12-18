@@ -29,6 +29,9 @@ Plan d'action Y10 — **fait dans le code le 2026-12-13** (vérifié en réel en
 
 ## Priorité moyenne
 
+- [x] **Anti-doublons massif** (2026-12-18) : dédup URI Spotify + texte normalisé dans `createMany` (batch + DB), réutilisation d'une playlist existante au lieu de duplication, `ALLOW_DUPLICATES=true` pour désactiver. Voir [[03 - Bugs connus et état]] L7/L9 et [[05 - Décisions ADR]] ADR-8/ADR-9.
+- [x] **Reprise au boot** (2026-12-18) : tracks Searching/Queued/Downloading ré-enfilés automatiquement au démarrage (ADR-10) — plus de tracks coincés après crash/vidage Redis.
+- [x] **Filtres track-list** (2026-12-18) : recherche + filtre statut + compteur dans le front, appliqués avant la limite de rendu (indispensable à partir de ~400 titres).
 - [x] **Annulation de tâches** (comme Seal) : `POST /api/track/playlist/:id/cancel` — tue yt-dlp, retire les jobs BullMQ, purge les `.part`, remet les titres à `New` ; bouton ban dans l'UI.
 - [x] **Progression fine** yt-dlp : parsing `% of` en direct → WS `trackProgress` → barre de progression par titre dans l'UI.
 - [x] **Doublons de fichiers** : suffixe `(2)`, `(3)` déterministe (par id) quand deux titres nettoient vers le même nom (`AC/DC` → `AC-DC`).
@@ -48,4 +51,7 @@ Plan d'action Y10 — **fait dans le code le 2026-12-13** (vérifié en réel en
 
 - SQLite `synchronize: true` : pratique en self-hosted mono-instance, à ne pas exposer en multi-instance.
 - `spotify-url-info` en repli : tronqué à ~100 titres si l'API web anonyme refuse le token (ADR-3).
+- Dédup texte (sans URI) : "Love" et "L.O.V.E." (même texte normalisé) sont considérés comme le même titre ; l'URI Spotify résout ça quand elle est disponible.
 - Karma frontend non exécuté en CI : les specs front peuvent dériver sans bruit.
+- Types jasmine qui fuient dans les specs jest (`@types/jasmine` transitif) : éviter `expect.objectContaining/rejects` dans les nouveaux specs.
+- `npm run build:be` depuis la racine suspendu >5 min sous Node 24 : utiliser `npx nest build` dans `src/backend`.

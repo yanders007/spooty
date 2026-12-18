@@ -1,7 +1,13 @@
 import { TrackService } from './track.service';
 import { TrackStatusEnum } from './track.entity';
+import {
+  isSameTrack,
+  normalizeTrackText,
+  trackDedupKeys,
+} from '../shared/track-key';
 
 function makeService() {
+  const config: any = { get: () => undefined };
   const repository: any = {
     create: (o: any) => o,
     save: jest.fn(async (input: any) => {
@@ -30,7 +36,14 @@ function makeService() {
     findOnYoutubeOne: jest.fn(async () => 'https://youtube.com/watch?v=x'),
     downloadAndFormat: jest.fn(async () => {}),
   };
-  const service = new TrackService(repository, queue, queue, utils, youtube);
+  const service = new TrackService(
+    repository,
+    queue,
+    queue,
+    utils,
+    youtube,
+    config,
+  );
   return { service, repository, queue, youtube };
 }
 
@@ -119,5 +132,105 @@ describe('TrackService', () => {
     // Les @Param Express sont des strings au runtime malgré le type number.
     await service.retry('5' as any);
     expect(youtube.clearCancelled).toHaveBeenCalledWith(5);
+  });
+
+  it('createMany skips tracks already in DB for the same playlist (normalized keys)', async () => {
+    const { service, repository, queue } = makeService();
+    // Déjà en DB : accent/casse différents mais même titre.
+    repository.find.mockResolvedValue([
+      { id: 1, artist: 'Beyoncé', name: 'Halo!', spotifyUri: undefined },
+    ]);
+    const saved = await service.createMany(
+      [
+        { artist: 'beyonce', name: 'halo', spotifyUri: 'spotify:track:X1' },
+        { artist: 'A', name: 'New Song', spotifyUri: 'spotify:track:X2' },
+      ] as any,
+      playlist,
+    );
+    expect(saved.length).toBe(1);
+    expect(saved[0].name).toBe('New Song');
+    expect(queue.addBulk).toHaveBeenCalledTimes(1);
+    expect(queue.addBulk.mock.calls[0][0].length).toBe(1);
+  });
+
+  it('createMany matches legacy rows without uri via the text key', async () => {
+    const { service, repository } = makeService();
+    repository.find.mockResolvedValue([
+      { id: 1, artist: 'AC/DC', name: 'T.N.T.', spotifyUri: undefined },
+    ]);
+    const saved = await service.createMany(
+      [{ artist: 'ACDC', name: 'TNT', spotifyUri: 'spotify:track:X3' }] as any,
+      playlist,
+    );
+    expect(saved.length).toBe(0);
+  });
+
+  it('createMany keeps going when the DB dedup check fails', async () => {
+    const { service, repository } = makeService();
+    repository.find.mockRejectedValue(new Error('db down'));
+    const saved = await service.createMany(
+      [{ artist: 'A', name: 'One' }] as any,
+      playlist,
+    );
+    expect(saved.length).toBe(1);
+  });
+
+  it('recoverInterruptedTracks re-enqueues stuck tracks (search or download)', async () => {
+    const { service, repository, queue } = makeService();
+    repository.find.mockResolvedValue([
+      {
+        id: 1,
+        artist: 'A',
+        name: 'One',
+        status: TrackStatusEnum.Downloading,
+        youtubeUrl: 'https://youtu.be/x',
+      },
+      { id: 2, artist: 'A', name: 'Two', status: TrackStatusEnum.Searching },
+    ]);
+    const count = await service.recoverInterruptedTracks();
+    expect(count).toBe(2);
+    // queue.add(name, data, opts) -> jobId dans le 3e argument
+    const jobIds = queue.add.mock.calls.map((c: any[]) => c[2]?.jobId);
+    expect(jobIds).toContain('dl-1');
+    expect(jobIds).toContain('id-2');
+    const updatedIds = repository.update.mock.calls.map((c: any[]) => c[0]);
+    expect(updatedIds).toContain(1);
+    expect(updatedIds).toContain(2);
+  });
+
+  it('recoverInterruptedTracks returns 0 when nothing is stuck', async () => {
+    const { service, repository } = makeService();
+    repository.find.mockResolvedValue([]);
+    expect(await service.recoverInterruptedTracks()).toBe(0);
+  });
+});
+
+describe('track dedup keys', () => {
+  it('normalizes accents, case, punctuation and spaces', () => {
+    expect(normalizeTrackText('Beyoncé — Halo! (Live)')).toBe(
+      'beyoncehalolive',
+    );
+    expect(normalizeTrackText('  BEYONCE   halo ')).toBe('beyoncehalo');
+    expect(normalizeTrackText('AC/DC')).toBe('acdc');
+    expect(normalizeTrackText('T.N.T.')).toBe('tnt');
+  });
+
+  it('prefers the immutable Spotify uri when present', () => {
+    expect(
+      trackDedupKeys({ artist: 'A', name: 'B', spotifyUri: 'spotify:track:X' }),
+    ).toEqual(['uri:spotify:track:x', 't:a|b']);
+  });
+
+  it('detects the same track via any shared key (uri or text)', () => {
+    expect(
+      isSameTrack(
+        { artist: 'Beyoncé', name: 'Halo', spotifyUri: 'spotify:track:X' },
+        { artist: 'beyonce', name: 'halo' },
+      ),
+    ).toBe(true);
+    expect(
+      isSameTrack({ artist: 'A', name: 'B' }, { artist: 'C', name: 'D' }),
+    ).toBe(false);
+    expect(isSameTrack(null, null)).toBe(false);
   });
 });

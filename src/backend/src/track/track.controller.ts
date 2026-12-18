@@ -46,7 +46,8 @@ export class TrackController {
     @Query('clientId') rawQueryClientId?: string,
   ): Promise<StreamableFile> {
     const clientId =
-      normalizeClientId(rawHeaderClientId) ?? normalizeClientId(rawQueryClientId);
+      normalizeClientId(rawHeaderClientId) ??
+      normalizeClientId(rawQueryClientId);
     const track = await this.service.get(Number(id));
     if (
       !track ||
@@ -124,7 +125,8 @@ export class TrackController {
   ): Promise<void> {
     const id = Number(playlistId);
     const clientId =
-      normalizeClientId(rawHeaderClientId) ?? normalizeClientId(rawQueryClientId);
+      normalizeClientId(rawHeaderClientId) ??
+      normalizeClientId(rawQueryClientId);
     const tracks = await this.service.getAllByPlaylist(id, clientId);
     if (!tracks.length) {
       throw new NotFoundException(`No tracks found for playlist ${id}`);

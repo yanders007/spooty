@@ -1,4 +1,9 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { PlaylistEntity } from './playlist.entity';
@@ -53,7 +58,10 @@ export class PlaylistService implements OnGatewayConnection {
 
   async assertOwner(id: number, clientId?: string): Promise<PlaylistEntity> {
     const existing = await this.findOne(id);
-    if (!existing || (clientId && existing.clientId && existing.clientId !== clientId)) {
+    if (
+      !existing ||
+      (clientId && existing.clientId && existing.clientId !== clientId)
+    ) {
       throw new NotFoundException(`Playlist ${id} not found`);
     }
     return existing;
@@ -62,7 +70,9 @@ export class PlaylistService implements OnGatewayConnection {
   async remove(id: number, clientId?: string): Promise<void> {
     const existing = await this.assertOwner(id, clientId);
     await this.repository.delete(id);
-    emitToClient(this.io, existing.clientId, WsPlaylistOperation.Delete, { id });
+    emitToClient(this.io, existing.clientId, WsPlaylistOperation.Delete, {
+      id,
+    });
   }
 
   private toTrackEntities(tracks: SpotifyTrack[]) {
@@ -72,13 +82,85 @@ export class PlaylistService implements OnGatewayConnection {
         artist: track.artist,
         name: track.name,
         spotifyUrl: track.previewUrl ?? '',
+        spotifyUri: track.uri,
         duration: track.duration,
       }));
+  }
+
+  /**
+   * Playlist déjà existante avec la même URL Spotify (et le même client) ?
+   * On la réutilise au lieu d'en créer une copie : c'est LA source n°1 de
+   * doublons (double POST, re-clic pendant la création, partage de lien).
+   * La réutilisation rafraîchit les titres manquants (dédup gère le reste).
+   */
+  private async findDuplicatePlaylist(
+    spotifyUrl: string,
+    clientId?: string,
+  ): Promise<PlaylistEntity | undefined> {
+    // Sans clientId on ne peut pas savoir à qui appartient la playlist :
+    // on ne déduplique que quand les deux côtés ont le même clientId
+    // (les vieux clients / usages API sans clientId gardent l'ancien comportement).
+    if (!clientId) return undefined;
+    const sameUrl = await this.repository.find({
+      where: { spotifyUrl },
+    });
+    return sameUrl.find((p) => p.clientId === clientId);
+  }
+
+  /**
+   * (Re)synchronise une playlist existante avec Spotify : met à jour le nom,
+   * efface l'erreur, et crée les titres manquants (createMany déduplique).
+   * Utilisée par la réutilisation de playlist ET par le job horaire.
+   */
+  async syncPlaylistTracks(playlist: PlaylistEntity): Promise<number> {
+    const detail = await this.spotifyService.getPlaylistDetail(
+      playlist.spotifyUrl,
+    );
+    const updates: Partial<PlaylistEntity> = {
+      name: detail.name,
+      error: undefined,
+    };
+    this.createPlaylistFolderStructure(detail.name);
+    await this.repository.update(playlist.id, updates);
+    playlist.name = detail.name;
+    playlist.error = undefined;
+    const added = await this.trackService.createMany(
+      this.toTrackEntities(detail.tracks ?? []),
+      playlist,
+    );
+    emitToClient(this.io, playlist.clientId, WsPlaylistOperation.Update, {
+      ...playlist,
+      ...updates,
+    });
+    return added.length;
   }
 
   async create(playlist: PlaylistEntity): Promise<void> {
     if (!playlist?.spotifyUrl?.trim()) {
       throw new BadRequestException('spotifyUrl is required');
+    }
+    const existing = await this.findDuplicatePlaylist(
+      playlist.spotifyUrl,
+      playlist.clientId,
+    );
+    if (existing) {
+      this.logger.log(
+        `Playlist for ${playlist.spotifyUrl} already exists (id ${existing.id}) — refreshing instead of duplicating`,
+      );
+      try {
+        await this.syncPlaylistTracks(existing);
+      } catch (err: any) {
+        this.logger.warn(
+          `Refresh of existing playlist ${existing.id} failed: ${err?.message || err}`,
+        );
+        // Mise à jour directe : l'ownership est déjà établi par findDuplicatePlaylist.
+        await this.repository.update(existing.id, { error: String(err) });
+        emitToClient(this.io, existing.clientId, WsPlaylistOperation.Update, {
+          ...existing,
+          error: String(err),
+        });
+      }
+      return;
     }
     let detail;
     let playlist2Save: PlaylistEntity;
@@ -103,7 +185,12 @@ export class PlaylistService implements OnGatewayConnection {
       ...playlist,
       createdAt: playlist.createdAt || Date.now(),
     });
-    emitToClient(this.io, savedPlaylist.clientId, WsPlaylistOperation.New, savedPlaylist);
+    emitToClient(
+      this.io,
+      savedPlaylist.clientId,
+      WsPlaylistOperation.New,
+      savedPlaylist,
+    );
     return savedPlaylist;
   }
 
@@ -117,7 +204,12 @@ export class PlaylistService implements OnGatewayConnection {
     }
     await this.repository.update(id, playlist);
     const dbPlaylist = await this.findOne(id);
-    emitToClient(this.io, dbPlaylist?.clientId, WsPlaylistOperation.Update, dbPlaylist);
+    emitToClient(
+      this.io,
+      dbPlaylist?.clientId,
+      WsPlaylistOperation.Update,
+      dbPlaylist,
+    );
   }
 
   async retryFailedOfPlaylist(id: number, clientId?: string): Promise<void> {
@@ -125,10 +217,18 @@ export class PlaylistService implements OnGatewayConnection {
       await this.assertOwner(id, clientId);
     }
     const tracks = await this.trackService.getAllByPlaylist(id);
-    for (const track of tracks) {
-      if (track.status === TrackStatusEnum.Error) {
-        await this.trackService.retry(track.id);
-      }
+    const failed = tracks.filter((t) => t.status === TrackStatusEnum.Error);
+    // Par lots de 10 : une playlist de 400 titres en erreur ne déclenche
+    // pas 400 appels séquentiels (ni 400 appels simultanés).
+    const CHUNK = 10;
+    for (let i = 0; i < failed.length; i += CHUNK) {
+      await Promise.all(
+        failed
+          .slice(i, i + CHUNK)
+          .map((track) =>
+            this.trackService.retry(track.id, clientId).catch(() => {}),
+          ),
+      );
     }
   }
 
@@ -145,26 +245,11 @@ export class PlaylistService implements OnGatewayConnection {
     const activePlaylists = await this.findAll({}, { active: true });
     for (const playlist of activePlaylists) {
       try {
-        const tracks = await this.spotifyService.getPlaylistTracks(
-          playlist.spotifyUrl,
-        );
-        this.createPlaylistFolderStructure(playlist.name);
-
-        // Dédup en mémoire (1 requête) au lieu d'une requête par titre.
-        const existing = await this.trackService.getAllByPlaylist(playlist.id);
-        const existingKeys = new Set(
-          existing.map((t) =>
-            `${t.artist}|${t.name}|${t.spotifyUrl ?? ''}`.toLowerCase(),
-          ),
-        );
-        const newTracks = this.toTrackEntities(tracks).filter(
-          (t) =>
-            !existingKeys.has(
-              `${t.artist}|${t.name}|${t.spotifyUrl ?? ''}`.toLowerCase(),
-            ),
-        );
-        if (newTracks.length) {
-          await this.trackService.createMany(newTracks, playlist);
+        const added = await this.syncPlaylistTracks(playlist);
+        if (added > 0) {
+          this.logger.log(
+            `Playlist ${playlist.id}: ${added} new track(s) added by hourly sync`,
+          );
         }
       } catch (err) {
         this.logger.error(

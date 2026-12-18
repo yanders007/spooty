@@ -7,6 +7,33 @@ Retour : [[🏠 Index]] · **Nouvelle session ? Ajoute ton entrée en haut** (da
 
 ---
 
+## 2026-12-18 — Anti-doublons renforcé + reprise au boot + filtres front (session Freepi)
+
+**Objectif utilisateur** : meilleure prise en charge des longues playlists (400+ titres) et limitation des doublons.
+
+**Fait (code)** :
+- **Dédup des titres** (nouveau `shared/track-key.ts`) :
+  - clé forte = URI Spotify (`spotify:track:<id>`) → nouvelle colonne `TrackEntity.spotifyUri` (`synchronize: true` l'ajoute automatiquement au boot, sans migration) ;
+  - clé de repli = texte normalisé (accents, casse, ponctuation et séparateurs supprimés : "AC/DC" == "acdc", "T.N.T." == "tnt", espaces insécables inclus) ;
+  - comparaison par **toutes** les clés → les anciens titres en DB (sans uri) matchent quand même les nouveaux.
+- **`TrackService.createMany`** : dédup dans le batch **et contre la DB** (re-POST de la même playlist, double clic, job horaire concurrent) ; désactivable via `ALLOW_DUPLICATES=true` ; INSERT / `addBulk` / émissions WS désormais **par chunks** (50 / 100 / 150) — plus aucune requête ni frame géante sur 400–2000 titres ; log du nombre de doublons sautés.
+- **Anti-doublon de playlists** : `PlaylistService.create` réutilise une playlist existante avec la même `spotifyUrl` + même `clientId` → resynchronise les titres manquants au lieu de créer une copie (la source n°1 de doublons). Sans clientId (vieux clients/API), comportement historique conservé.
+- **`syncPlaylistTracks(playlist)`** factorisé : utilisé par la réutilisation ET le job horaire (`checkActivePlaylists`), dédup + maj du nom + effacement de l'erreur + WS `playlistUpdate`.
+- **Reprise au boot** : `TrackService.recoverInterruptedTracks()` branché sur `onApplicationBootstrap` (+2 s, timer unref) — les tracks restés en Searching/Queued/Downloading après un crash/vidage Redis sont ré-enfilés automatiquement (téléchargement direct si `youtubeUrl` connu, sinon recherche). Fini les tracks coincés pour toujours après un restart.
+- **`retryFailedOfPlaylist`** : retry par lots de 10 en parallèle (400 titres en erreur ne prennent plus 400 appels séquentiels) ; `clientId` maintenant propagé au retry unitaire (ownership vérifié).
+- **Front `track-list`** : barre de filtres (recherche texte insensible aux accents/casse + filtre par statut + compteur "X / Y titres") appliquée **avant** la limite de rendu des 100 lignes — on cherche/filtre dans toute la playlist de 400+ titres sans surcharger le DOM ; "voir plus" compte les titres filtrés ; filtres réinitialisés au changement de playlist.
+- **Env** : `ALLOW_DUPLICATES` ajouté à `environmentEnum.ts`, `.env.default`, `.env.docker` (défaut = dédup actif).
+- **Tests** : nouveau `playlist.service.spec.ts` (réutilisation, non-hijack d'un autre client, création normale, erreur Spotify, retryFailed, ownership) ; `track.service.spec.ts` enrichi (dédup DB normalisée, match legacy sans uri, résilience si la DB échoue, recovery au boot, clés de dédup) — **30/30 verts**.
+
+**Vérifications réelles (Node 24, poste Windows)** : `nest build` backend ✅, `ng build` frontend ✅, `eslint --max-warnings 0` ✅, jest backend 30/30 ✅.
+
+**Problèmes rencontrés pendant la session** :
+- `npm run build:be` depuis la racine reste suspendu >5 min sous Node 24 (npm ré-sout l'arbre workspaces) → passer par `npx nest build` dans `src/backend` directement (le piège Node 20/sqlite3 du vault reste d'application).
+- Fuite de types jasmine dans les specs jest (`expect.objectContaining`/`rejects` refusés par ts-jest) → specs écrites avec des matchers simples, comme les specs existantes.
+- (Rappel connu) `nest build` efface `dist/backend/` → la DB et les downloads de test disparaissent à chaque build backend.
+
+**Reste à faire** : voir [[07 - TODO et roadmap]] (déploiement Render + cookies, L1 pathfinder GraphQL si l'embed tronque encore, disque persistant).
+
 ## 2026-12-13 (suite) — Optimisation RAM Render Free + recherche YouTube + isolation par appareil
 
 **Problèmes observés dans les logs Render (`2026-12-13 07:44–07:52 UTC`)** :

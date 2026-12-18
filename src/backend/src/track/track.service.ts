@@ -1,4 +1,9 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnApplicationBootstrap,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { TrackEntity, TrackStatusEnum } from './track.entity';
@@ -17,6 +22,9 @@ import { UtilsService } from '../shared/utils.service';
 import { Queue } from 'bullmq';
 import { InjectQueue } from '@nestjs/bullmq';
 import { YoutubeService, isDownloadCancelled } from '../shared/youtube.service';
+import { trackDedupKeys } from '../shared/track-key';
+import { EnvironmentEnum } from '../environmentEnum';
+import { ConfigService } from '@nestjs/config';
 
 enum WsTrackOperation {
   New = 'trackNew',
@@ -31,11 +39,18 @@ const DOWNLOAD_JOB_PREFIX = 'dl-';
 
 @WebSocketGateway()
 @Injectable()
-export class TrackService implements OnGatewayConnection {
+export class TrackService
+  implements OnGatewayConnection, OnApplicationBootstrap
+{
   @WebSocketServer() io: Server;
   private readonly logger = new Logger(TrackService.name);
   private readonly cancelledTracks = new Set<number>();
   private readonly trackClientMap = new Map<number, string>();
+
+  /** Taille des sous-lots DB/WS : évite les requêtes géantes sur 400+ titres. */
+  private static readonly DB_CHUNK_SIZE = 50;
+  private static readonly WS_CHUNK_SIZE = 150;
+  private static readonly QUEUE_CHUNK_SIZE = 100;
 
   handleConnection(client: Socket): void {
     joinClientRoom(client);
@@ -48,6 +63,7 @@ export class TrackService implements OnGatewayConnection {
     @InjectQueue('track-search-processor') private trackSearchQueue: Queue,
     private readonly utilsService: UtilsService,
     private readonly youtubeService: YoutubeService,
+    private readonly configService: ConfigService,
   ) {
     // Progression fine yt-dlp -> WS (le front met à jour la barre sans recharger le track).
     this.youtubeService.onProgress = (trackId: number, percent: number) => {
@@ -99,11 +115,7 @@ export class TrackService implements OnGatewayConnection {
     }
     this.trackClientMap.delete(Number(id));
     await this.repository.delete(id);
-    this.emit(
-      WsTrackOperation.Delete,
-      { id },
-      existing?.playlist?.clientId,
-    );
+    this.emit(WsTrackOperation.Delete, { id }, existing?.playlist?.clientId);
   }
 
   /** Supprime un éventuel ancien job (failed/completed) pour ne pas bloquer le nouvel ajout BullMQ. */
@@ -146,43 +158,108 @@ export class TrackService implements OnGatewayConnection {
     );
   }
 
+  private duplicatesAllowed(): boolean {
+    const raw = (
+      this.configService.get<string>(EnvironmentEnum.ALLOW_DUPLICATES) ??
+      process.env[EnvironmentEnum.ALLOW_DUPLICATES] ??
+      ''
+    )
+      .toString()
+      .trim()
+      .toLowerCase();
+    return raw === 'true' || raw === '1' || raw === 'yes';
+  }
+
+  private chunk<T>(items: T[], size: number): T[][] {
+    const out: T[][] = [];
+    for (let i = 0; i < items.length; i += size) {
+      out.push(items.slice(i, i + size));
+    }
+    return out;
+  }
+
   /**
-   * Création en masse (longues playlists) : un seul INSERT, un seul
-   * addBulk, un seul événement WS. La réponse HTTP de création de
-   * playlist ne dépend plus du nombre de titres.
+   * Création en masse (longues playlists, 400+ titres) :
+   *  - dédup dans le batch ET contre les titres déjà en DB de la playlist
+   *    (re-POST de la même URL, job horaire concurrent, doubles clics...),
+   *  - INSERT / jobs BullMQ / événements WS par chunks (aucune requête
+   *    géante, la réponse HTTP ne dépend pas du nombre de titres).
    */
   async createMany(
     tracks: Array<Partial<TrackEntity>>,
     playlist: PlaylistEntity,
+    options: { skipExistingCheck?: boolean } = {},
   ): Promise<TrackEntity[]> {
+    if (!tracks?.length) return [];
+
     const seen = new Set<string>();
-    const unique = tracks.filter((t) => {
+    const batchUnique = tracks.filter((t) => {
       if (!t?.name) return false;
-      const key =
-        `${t.artist ?? ''}|${t.name}|${t.spotifyUrl ?? ''}`.toLowerCase();
-      if (seen.has(key)) return false;
-      seen.add(key);
+      const keys = trackDedupKeys(t as TrackEntity);
+      if (!keys.length) return false;
+      if (keys.some((key) => seen.has(key))) return false;
+      keys.forEach((key) => seen.add(key));
       return true;
     });
-    if (!unique.length) return [];
+    if (!batchUnique.length) return [];
+
+    let candidates = batchUnique;
+    // Dédup contre la DB (désactivable via ALLOW_DUPLICATES=true).
+    if (
+      !options.skipExistingCheck &&
+      !this.duplicatesAllowed() &&
+      playlist?.id
+    ) {
+      try {
+        const existing = await this.repository.find({
+          where: { playlist: { id: playlist.id } },
+        });
+        const existingKeys = new Set<string>();
+        for (const t of existing) {
+          trackDedupKeys(t).forEach((key) => existingKeys.add(key));
+        }
+        candidates = batchUnique.filter(
+          (t) =>
+            !trackDedupKeys(t as TrackEntity).some((key) =>
+              existingKeys.has(key),
+            ),
+        );
+        if (candidates.length < batchUnique.length) {
+          this.logger.log(
+            `Playlist ${playlist.id}: ${batchUnique.length - candidates.length} duplicate(s) skipped (already in DB)`,
+          );
+        }
+      } catch (err: any) {
+        this.logger.warn(
+          `DB dedup check failed, proceeding without it: ${err?.message || err}`,
+        );
+      }
+    }
+    if (!candidates.length) return [];
 
     const now = Date.now();
-    const entities = unique.map((t) =>
-      this.repository.create({
-        ...t,
-        createdAt: (t as TrackEntity).createdAt || now,
-        playlist,
-      }),
-    );
-    const saved = await this.repository.save(entities);
+    const saved: TrackEntity[] = [];
+    for (const chunk of this.chunk(candidates, TrackService.DB_CHUNK_SIZE)) {
+      const entities = chunk.map((t) =>
+        this.repository.create({
+          ...t,
+          createdAt: (t as TrackEntity).createdAt || now,
+          playlist,
+        }),
+      );
+      const inserted = await this.repository.save(entities);
+      saved.push(...(Array.isArray(inserted) ? inserted : [inserted]));
+    }
 
-    await this.trackSearchQueue.addBulk(
-      saved.map((track) => ({
-        name: '',
-        data: track,
-        opts: { jobId: `${SEARCH_JOB_PREFIX}${track.id}` },
-      })),
-    );
+    for (const chunk of this.chunk(saved, TrackService.QUEUE_CHUNK_SIZE)) {
+      await this.trackSearchQueue.addBulk(
+        chunk.map((track) => ({
+          name: '',
+          data: track,
+          opts: { jobId: `${SEARCH_JOB_PREFIX}${track.id}` },
+        })),
+      );
+    }
 
     if (playlist.clientId) {
       for (const track of saved) {
@@ -190,15 +267,69 @@ export class TrackService implements OnGatewayConnection {
       }
     }
 
-    this.emit(
-      WsTrackOperation.BatchNew,
-      {
-        tracks: saved.map((t) => this.withPlaylistId(t)),
-        playlistId: playlist.id,
-      },
-      playlist.clientId,
-    );
+    // WS par chunks : un unique payload de 1000 titres pourrait dépasser
+    // les limites de frame Socket.IO / saturer le navigateur.
+    for (const chunk of this.chunk(saved, TrackService.WS_CHUNK_SIZE)) {
+      this.emit(
+        WsTrackOperation.BatchNew,
+        {
+          tracks: chunk.map((t) => this.withPlaylistId(t)),
+          playlistId: playlist.id,
+        },
+        playlist.clientId,
+      );
+    }
     return saved;
+  }
+
+  /**
+   * Reprise après redémarrage (Render redémarre souvent, Redis peut être
+   * vidé) : les tracks restés en Searching/Queued/Downloading sont
+   * ré-enfilés automatiquement au boot au lieu de rester coincés pour
+   * toujours. Les fichiers déjà présents sont sautés par le downloader
+   * (skip-if-exists), donc la reprise ne retélécharge pas ce qui est fait.
+   */
+  async recoverInterruptedTracks(): Promise<number> {
+    const stuck = await this.repository.find({
+      where: [
+        { status: TrackStatusEnum.Searching },
+        { status: TrackStatusEnum.Queued },
+        { status: TrackStatusEnum.Downloading },
+      ],
+    });
+    if (!stuck.length) return 0;
+    this.logger.log(
+      `Recovery: re-enqueueing ${stuck.length} interrupted track(s) after restart`,
+    );
+    for (const track of stuck) {
+      try {
+        await this.update(track.id, {
+          status: TrackStatusEnum.New,
+          error: undefined,
+        });
+        if (track.youtubeUrl) {
+          await this.enqueueDownload({ ...track, status: TrackStatusEnum.New });
+        } else {
+          await this.enqueueSearch(track);
+        }
+      } catch (err: any) {
+        this.logger.warn(
+          `Recovery failed for track ${track.id}: ${err?.message || err}`,
+        );
+      }
+    }
+    return stuck.length;
+  }
+
+  onApplicationBootstrap(): void {
+    // Petit délai : laisse BullMQ finir de se connecter à Redis.
+    const timer = setTimeout(() => {
+      this.recoverInterruptedTracks().catch((err: any) =>
+        this.logger.warn(`Boot recovery failed: ${err?.message || err}`),
+      );
+    }, 2000);
+    // Ne pas garder le process vivant juste pour ce timer (tests).
+    (timer as any).unref?.();
   }
 
   async update(id: number, track: Partial<TrackEntity>): Promise<void> {
